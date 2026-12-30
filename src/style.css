@@ -833,6 +833,182 @@ canvas {
   display: none;
 }
 
+/* =========================================================================
+   COMPACT TOP-CENTER RUN TIMER PILL & E-75 RUN COMPLETE OVERLAY CARD
+   ========================================================================= */
+.e75-timer-pill {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgba(14, 18, 32, 0.48);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  z-index: 30;
+}
+
+.e75-timer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.36);
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.e75-timer-pill.is-running .e75-timer-dot {
+  background: #f5a97f;
+  box-shadow: 0 0 8px rgba(245, 169, 127, 0.9);
+}
+
+.e75-timer-pill.is-finished .e75-timer-dot {
+  background: #38e27d;
+  box-shadow: 0 0 10px rgba(56, 226, 125, 0.9);
+}
+
+.e75-timer-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.e75-finish-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(12, 16, 28, 0.45);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: auto;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.28s ease, visibility 0.28s ease;
+}
+
+.e75-finish-overlay.is-visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.e75-finish-card {
+  width: min(410px, 90vw);
+  padding: 26px 28px;
+  border-radius: 18px;
+  background: rgba(16, 20, 36, 0.82);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(245, 169, 127, 0.34);
+  box-shadow: 0 26px 70px rgba(0, 0, 0, 0.68);
+  text-align: center;
+}
+
+.e75-finish-tag {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(56, 226, 125, 0.16);
+  border: 1px solid rgba(56, 226, 125, 0.42);
+  color: #7df7ae;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  margin-bottom: 10px;
+}
+
+.e75-finish-title {
+  font-family: 'Barlow Condensed', sans-serif;
+  font-size: 34px;
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: 0.04em;
+  color: #ffffff;
+  margin-bottom: 16px;
+}
+
+.e75-finish-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.e75-finish-stat {
+  padding: 12px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.e75-finish-stat-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.e75-finish-stat-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 19px;
+  font-weight: 700;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.e75-finish-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.e75-finish-btn {
+  flex: 1 1 0;
+  padding: 11px 14px;
+  border-radius: 10px;
+  font-family: 'Inter', sans-serif;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.e75-finish-btn:active {
+  transform: scale(0.96);
+}
+
+.e75-finish-btn-secondary {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.e75-finish-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.e75-finish-btn-primary {
+  background: linear-gradient(135deg, rgba(242, 169, 59, 0.92), rgba(232, 114, 72, 0.92));
+  border: 1px solid rgba(245, 169, 127, 0.72);
+  color: #0b111c;
+}
+
 .e75-scale-group {
   display: flex;
   gap: 4px;
@@ -876,6 +1052,13 @@ canvas {
     top: max(46px, calc(env(safe-area-inset-top) + 38px));
     font-size: 10px;
     padding: 3px 8px;
+  }
+  .e75-timer-pill {
+    top: max(8px, env(safe-area-inset-top));
+    padding: 4px 11px;
+  }
+  .e75-timer-val {
+    font-size: 12px;
   }
   .cpm2-touch-zone {
     padding: 8px;

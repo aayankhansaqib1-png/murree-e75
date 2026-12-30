@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SpawnPoint } from '../types';
+import { MAP_SCALE, SpawnPoint } from '../types';
 
 export interface StartingBayColliderBox {
   center: THREE.Vector3;
@@ -81,8 +81,8 @@ export function buildStartingBay(
     }
   }
 
-  // Place barricade ~11.5 m behind spawn (3 stations at 4 m spacing ≈ 12 m back along road centerline)
-  const backIdx = Math.max(1, nearestIdx - 3);
+  // Place barricade safely behind the spawn & start petrol pump entrance (~18 m back along road centerline)
+  const backIdx = Math.max(1, nearestIdx - 5);
   const bPt = splinePoints[backIdx];
   const fPrev = splinePoints[Math.max(0, backIdx - 1)];
   const fNext = splinePoints[Math.min(splinePoints.length - 1, backIdx + 1)];
@@ -94,7 +94,7 @@ export function buildStartingBay(
   group.position.copy(centerPos);
   group.rotation.y = yaw;
 
-  // 1. Full-width concrete Jersey barricade blocks spanning the entire 17 m dual-carriageway (-8.9..+8.9 m)
+  // 1. Full-width concrete Jersey barricade blocks spanning the entire scaled dual-carriageway
   const concreteMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(0x4a5059),
     roughness: 0.88,
@@ -102,7 +102,6 @@ export function buildStartingBay(
     envMapIntensity: 0.42,
   });
 
-  // Extruded authentic Jersey barrier cross-section spanning 17.8 m wide
   const jShape = new THREE.Shape();
   jShape.moveTo(-0.42, -0.35);
   jShape.lineTo(0.42, -0.35);
@@ -114,7 +113,10 @@ export function buildStartingBay(
   jShape.lineTo(-0.42, 0.14);
   jShape.closePath();
 
-  const blockWidth = 2.86;
+  const totalSpan = 17.8 * MAP_SCALE;
+  const numBlocks = Math.max(6, Math.round(6 * MAP_SCALE));
+  const spacing = totalSpan / numBlocks;
+  const blockWidth = spacing - 0.10;
   const blockGeo = new THREE.ExtrudeGeometry(jShape, {
     depth: blockWidth,
     bevelEnabled: true,
@@ -123,10 +125,8 @@ export function buildStartingBay(
     bevelSegments: 2,
   });
   blockGeo.translate(0, 0, -blockWidth * 0.5);
-  blockGeo.rotateY(Math.PI * 0.5); // orient length along local X (across highway width)
+  blockGeo.rotateY(Math.PI * 0.5);
 
-  const numBlocks = 6;
-  const spacing = 2.98;
   for (let i = 0; i < numBlocks; i++) {
     const xPos = (i - (numBlocks - 1) * 0.5) * spacing;
     const block = new THREE.Mesh(blockGeo, concreteMat);
@@ -136,7 +136,7 @@ export function buildStartingBay(
   }
 
   // Dark concrete back-wall panel closing off the rear void behind spawn up to 2.8 m high
-  const backdropGeo = new THREE.BoxGeometry(18.6, 2.8, 0.55);
+  const backdropGeo = new THREE.BoxGeometry(totalSpan + 0.8, 2.8, 0.55);
   const backdropMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(0x1f2630),
     roughness: 0.92,
@@ -149,7 +149,7 @@ export function buildStartingBay(
 
   // 2. Reflective Red-and-White Chevron Warning Boards mounted cleanly atop the barricade
   const chevronTex = createRedWhiteChevronTexture(maxAnisotropy);
-  chevronTex.repeat.set(3, 1);
+  chevronTex.repeat.set(Math.round(3 * MAP_SCALE), 1);
 
   const boardMat = new THREE.MeshStandardMaterial({
     map: chevronTex,
@@ -167,16 +167,17 @@ export function buildStartingBay(
     envMapIntensity: 0.4,
   });
 
-  const boardGeo = new THREE.BoxGeometry(16.8, 0.68, 0.12);
+  const boardWidth = 16.8 * MAP_SCALE;
+  const boardGeo = new THREE.BoxGeometry(boardWidth, 0.68, 0.12);
   const board = new THREE.Mesh(boardGeo, [frameMat, frameMat, frameMat, frameMat, boardMat, frameMat]);
   board.position.set(0, 1.56, 0.08);
   group.add(board);
 
   // Vertical galvanized support posts connecting boards into Jersey barrier top
   const postGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.72, 8);
-  for (const px of [-6.8, -3.4, 0, 3.4, 6.8]) {
+  for (const frac of [-0.42, -0.21, 0, 0.21, 0.42]) {
     const post = new THREE.Mesh(postGeo, frameMat);
-    post.position.set(px, 1.32, 0.04);
+    post.position.set(frac * boardWidth, 1.32, 0.04);
     group.add(post);
   }
 
@@ -192,7 +193,7 @@ export function buildStartingBay(
   const beaconDomeGeo = new THREE.SphereGeometry(0.115, 14, 10);
   const beaconLights: THREE.PointLight[] = [];
 
-  for (const bx of [-4.25, 4.25]) {
+  for (const bx of [-4.25 * MAP_SCALE, 4.25 * MAP_SCALE]) {
     const base = new THREE.Mesh(beaconBaseGeo, frameMat);
     base.position.set(bx, 1.97, 0.08);
     group.add(base);
@@ -208,11 +209,11 @@ export function buildStartingBay(
     beaconLights.push(pl);
   }
 
-  // 4. Matching 4 m tall solid Rapier Box Collider (Group 2 walls) sealing the rear barricade
+  // 4. Matching 4 m tall solid Rapier Box Collider (Group 2 walls) sealing the scaled rear barricade
   const collider: StartingBayColliderBox = {
     center: new THREE.Vector3(centerPos.x, centerPos.y + 1.6, centerPos.z),
     rotationY: yaw,
-    halfExtents: { x: 9.6, y: 2.2, z: 0.65 },
+    halfExtents: { x: 9.6 * MAP_SCALE, y: 2.2, z: 0.65 },
   };
 
   let elapsed = 0;

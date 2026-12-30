@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
-import { E75PlacementsData, PlacementTransform } from '../types';
+import {
+  E75PlacementsData,
+  LandmarkPhysicsData,
+  MAP_SCALE,
+  PlacementTransform,
+  StaticBoxCollider,
+  StaticCylinderCollider,
+} from '../types';
 import { createWetAsphaltMaterial, WetAsphaltUniforms } from '../graphics/WetAsphaltMaterial';
 import { createNHASignTexture } from '../graphics/NHASignTexture';
 import { createFoliageMaterials, FoliageShaderHandle } from '../graphics/FoliageMaterial';
@@ -50,6 +57,7 @@ export interface TrimeshBuffer {
 export interface LoadedWorld {
   placements: E75PlacementsData;
   roadCollider: TrimeshBuffer;
+  landmarkPhysics: LandmarkPhysicsData;
   wetAsphaltUniforms: WetAsphaltUniforms;
   mountainUniforms: MountainShaderUniforms;
   foliageShaders: FoliageShaderHandle;
@@ -559,15 +567,19 @@ export async function loadE75World(
     collider: 0,
     props: 0,
     r34: 0,
+    startPump: 0,
+    endPlaza: 0,
     json: 0,
   };
   const reportAssetProgress = (label: string): void => {
     const pct =
       10 +
       (progressWeights.visual * 0.16 +
-        progressWeights.collider * 0.22 +
+        progressWeights.collider * 0.20 +
         progressWeights.props * 0.08 +
-        progressWeights.r34 * 0.40 +
+        progressWeights.r34 * 0.36 +
+        progressWeights.startPump * 0.08 +
+        progressWeights.endPlaza * 0.08 +
         progressWeights.json * 0.04) *
         82;
     onProgress?.(label, Math.min(90, pct));
@@ -591,22 +603,148 @@ export async function loadE75World(
         return res;
       });
 
-  reportAssetProgress('Streaming E-75 Expressway & Skyline GT-R R34...');
+  reportAssetProgress('Streaming E-75 Expressway, Landmarks & Skyline GT-R R34...');
 
-  const [visualGltf, colliderGltf, propsGltf, r34Gltf, placements] = await Promise.all([
-    trackLoad('visual', `${baseUrl}models/e75_visual.glb`, 'Loading E-75 highway chunks...'),
-    trackLoad('collider', `${baseUrl}models/e75_collider.glb`, 'Loading physics road surface...'),
-    trackLoad('props', `${baseUrl}models/e75_props.glb`, 'Loading Himalayan pines & hardware...'),
-    trackLoad('r34', `${baseUrl}models/r34_gtr.glb`, 'Loading Nissan Skyline GT-R R34...'),
-    fetch(`${baseUrl}models/e75_placements.json`).then((r) => {
-      if (!r.ok) throw new Error(`Failed to load e75_placements.json: ${r.status}`);
-      progressWeights.json = 1;
-      reportAssetProgress('Loading route placements...');
-      return r.json() as Promise<E75PlacementsData>;
-    }),
+  const [visualGltf, colliderGltf, propsGltf, r34Gltf, startPumpGltf, endPlazaGltf, rawPlacements] =
+    await Promise.all([
+      trackLoad('visual', `${baseUrl}models/e75_visual.glb`, 'Loading E-75 highway chunks...'),
+      trackLoad('collider', `${baseUrl}models/e75_collider.glb`, 'Loading physics road surface...'),
+      trackLoad('props', `${baseUrl}models/e75_props.glb`, 'Loading Himalayan pines & hardware...'),
+      trackLoad('r34', `${baseUrl}models/r34_gtr.glb`, 'Loading Nissan Skyline GT-R R34...'),
+      trackLoad('startPump', `${baseUrl}models/e75_start_pump.glb`, 'Loading E-75 Start Petrol Pump...'),
+      trackLoad('endPlaza', `${baseUrl}models/e75_end_plaza.glb`, 'Loading Murree Finish Overlook Plaza...'),
+      fetch(`${baseUrl}models/e75_placements.json`).then((r) => {
+        if (!r.ok) throw new Error(`Failed to load e75_placements.json: ${r.status}`);
+        progressWeights.json = 1;
+        reportAssetProgress('Loading route placements...');
+        return r.json() as Promise<E75PlacementsData>;
+      }),
+    ]);
+
+  onProgress?.('Scaling E-75 Expressway & aligning landmarks...', 91);
+
+  // =========================================================================
+  // 1. UNIFORM MAP_SCALE (1.45x) ACROSS VISUALS, COLLIDERS, SPLINES & PROPS
+  // =========================================================================
+  const scalePropList = (list?: PlacementTransform[]): PlacementTransform[] =>
+    (list ?? []).map((item) => ({
+      ...item,
+      position: [
+        item.position[0] * MAP_SCALE,
+        item.position[1] * MAP_SCALE,
+        item.position[2] * MAP_SCALE,
+      ],
+      scale: item.scale * MAP_SCALE,
+      bulb: item.bulb
+        ? [item.bulb[0] * MAP_SCALE, item.bulb[1] * MAP_SCALE, item.bulb[2] * MAP_SCALE]
+        : undefined,
+    }));
+
+  const rawSplinePoints: [number, number, number][] =
+    rawPlacements.splinePoints && rawPlacements.splinePoints.length > 0
+      ? rawPlacements.splinePoints
+      : rawPlacements.splineSamples.map((s) => [s[0], s[1], s[2]]);
+
+  const splinePoints: [number, number, number][] = rawSplinePoints.map((p) => [
+    p[0] * MAP_SCALE,
+    p[1] * MAP_SCALE,
+    p[2] * MAP_SCALE,
   ]);
 
-  onProgress?.('Building golden-hour materials & Himalayan skyline...', 91);
+  const splineSamples: [number, number, number, number, number, number][] =
+    rawPlacements.splineSamples.map((s) => [
+      s[0] * MAP_SCALE,
+      s[1] * MAP_SCALE,
+      s[2] * MAP_SCALE,
+      s[3] * MAP_SCALE,
+      s[4], // gradePct invariant under uniform scale
+      s[5], // uphillYaw invariant under uniform scale
+    ]);
+
+  const chunkSize = (rawPlacements.chunkSize ?? 250) * MAP_SCALE;
+  const chunkCount = rawPlacements.chunkCount ?? 27;
+
+  const placements: E75PlacementsData = {
+    ...rawPlacements,
+    chunkSize,
+    chunkCount,
+    splinePoints,
+    splineSamples,
+    uphillSpawn: {
+      position: [
+        rawPlacements.uphillSpawn.position[0] * MAP_SCALE,
+        rawPlacements.uphillSpawn.position[1] * MAP_SCALE,
+        rawPlacements.uphillSpawn.position[2] * MAP_SCALE,
+      ],
+      yaw: rawPlacements.uphillSpawn.yaw,
+      pitch: rawPlacements.uphillSpawn.pitch,
+    },
+    downhillSpawn: {
+      position: [
+        rawPlacements.downhillSpawn.position[0] * MAP_SCALE,
+        rawPlacements.downhillSpawn.position[1] * MAP_SCALE,
+        rawPlacements.downhillSpawn.position[2] * MAP_SCALE,
+      ],
+      yaw: rawPlacements.downhillSpawn.yaw,
+      pitch: rawPlacements.downhillSpawn.pitch,
+    },
+    chir_pine_tall_a: scalePropList(rawPlacements.chir_pine_tall_a),
+    chir_pine_tall_b: scalePropList(rawPlacements.chir_pine_tall_b),
+    chir_pine_young_c: scalePropList(rawPlacements.chir_pine_young_c),
+    deodar_cedar_a: scalePropList(rawPlacements.deodar_cedar_a),
+    hillside_shrub_a: scalePropList(rawPlacements.hillside_shrub_a),
+    guardrail_post: scalePropList(rawPlacements.guardrail_post),
+    guardrail_reflector_l: scalePropList(rawPlacements.guardrail_reflector_l),
+    guardrail_reflector_r: scalePropList(rawPlacements.guardrail_reflector_r),
+    antiglare_blade: scalePropList(rawPlacements.antiglare_blade),
+    median_reflector: scalePropList(rawPlacements.median_reflector),
+    cliff_rock_a: scalePropList(rawPlacements.cliff_rock_a),
+    cliff_rock_b: scalePropList(rawPlacements.cliff_rock_b),
+    cliff_rock_c: scalePropList(rawPlacements.cliff_rock_c),
+    highway_lamp: scalePropList(rawPlacements.highway_lamp),
+    chevron_board: scalePropList(rawPlacements.chevron_board),
+    cats_eye_red: scalePropList(rawPlacements.cats_eye_red),
+    cats_eye_white: scalePropList(rawPlacements.cats_eye_white),
+    villageLights: (rawPlacements.villageLights ?? []).map((v) => [
+      v[0] * MAP_SCALE,
+      v[1] * MAP_SCALE,
+      v[2] * MAP_SCALE,
+      v[3],
+    ]),
+  };
+
+  // Scale e75_visual.glb & e75_collider.glb uniformly by MAP_SCALE BEFORE extracting trimeshes or bounding spheres!
+  visualGltf.scene.scale.setScalar(MAP_SCALE);
+  visualGltf.scene.updateMatrixWorld(true);
+
+  colliderGltf.scene.scale.setScalar(MAP_SCALE);
+  colliderGltf.scene.updateMatrixWorld(true);
+
+  let roadCollider: TrimeshBuffer = { vertices: new Float32Array(0), indices: new Uint32Array(0) };
+  let colliderRoadMesh: THREE.Mesh | null = null;
+  colliderGltf.scene.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    if (child.name.includes('Collider_Road')) {
+      colliderRoadMesh = child;
+      roadCollider = extractMeshTrimesh(child);
+    } else if (!child.name.includes('Collider_Walls') && roadCollider.vertices.length === 0) {
+      colliderRoadMesh = child;
+      roadCollider = extractMeshTrimesh(child);
+    }
+  });
+
+  // Helper: Raycast straight down onto the scaled Group 1 road surface for exact groundY
+  const roadRaycaster = new THREE.Raycaster();
+  const downDir = new THREE.Vector3(0, -1, 0);
+  const raycastRoadSurfaceY = (x: number, approxY: number, z: number): number => {
+    if (!colliderRoadMesh) return approxY;
+    roadRaycaster.set(new THREE.Vector3(x, approxY + 30.0, z), downDir);
+    const hits = roadRaycaster.intersectObject(colliderRoadMesh, false);
+    if (hits.length > 0) {
+      return hits[0].point.y;
+    }
+    return approxY;
+  };
 
   const { material: asphaltMat, uniforms: wetAsphaltUniforms } = createWetAsphaltMaterial();
   const { corridorMaterial, boulderMaterial, uniforms: mountainUniforms } = createMountainMaterial(aniso);
@@ -614,13 +752,6 @@ export async function loadE75World(
   const hwMats = createHighwayHardwareMaterials(aniso);
   const foliageShaders = createFoliageMaterials(aniso);
   const nhaSignTex = createNHASignTexture(aniso);
-
-  const chunkSize = placements.chunkSize ?? 250;
-  const chunkCount = placements.chunkCount ?? 27;
-  const splinePoints: [number, number, number][] =
-    placements.splinePoints && placements.splinePoints.length > 0
-      ? placements.splinePoints
-      : placements.splineSamples.map((s) => [s[0], s[1], s[2]]);
 
   const chunkStreamer = new ChunkStreamer(splinePoints, chunkSize, chunkCount);
 
@@ -634,14 +765,19 @@ export async function loadE75World(
         chunkStreamer.registerChunkObject(idx, node);
       }
     } else if (node.name === 'E75_NHA_Gantry' || node.name === 'NHA_Sign_Face') {
-      chunkStreamer.registerChunkObject(Math.min(chunkCount - 1, Math.floor(250 / chunkSize)), node);
+      chunkStreamer.registerChunkObject(
+        Math.min(chunkCount - 1, Math.floor((250 * MAP_SCALE) / chunkSize)),
+        node
+      );
     } else if (node.name === 'E75_Overpass') {
-      chunkStreamer.registerChunkObject(Math.min(chunkCount - 1, Math.floor(1800 / chunkSize)), node);
+      chunkStreamer.registerChunkObject(
+        Math.min(chunkCount - 1, Math.floor((1800 * MAP_SCALE) / chunkSize)),
+        node
+      );
     }
   });
 
   visualGltf.scene.traverse((child) => {
-    // Static map scene-graph hygiene: disable per-frame matrix recomputation & keep frustum culling enabled
     child.updateMatrix();
     child.matrixAutoUpdate = false;
     if (!(child instanceof THREE.Mesh)) return;
@@ -655,7 +791,6 @@ export async function loadE75World(
 
     if (child.name === 'E75_Asphalt' || matName.includes('E75_Asphalt')) {
       child.material = asphaltMat;
-      // Receive real-time sun shadow on desktop; mobile uses zero-cost grounded contact shadow plane
       child.receiveShadow = !isMobile;
     } else if (child.name === 'E75_ValleyTerrain' || child.name === 'E75_VistaMountains') {
       child.material = boulderMaterial;
@@ -687,7 +822,6 @@ export async function loadE75World(
         if (m instanceof THREE.MeshStandardMaterial) {
           m.envMapIntensity = 0.45;
           if (m.name.includes('Lamp_Emissive')) {
-            // Subtle warm dusk lamp glass — no harsh neon streetlight glare
             m.emissive = new THREE.Color(0xffc994);
             m.emissiveIntensity = 0.35;
           }
@@ -698,6 +832,293 @@ export async function loadE75World(
   });
   scene.add(visualGltf.scene);
 
+  // =========================================================================
+  // 2. START PETROL PUMP (`e75_start_pump.glb` at 1.0x real meters) & LAUNCH SPAWN
+  // =========================================================================
+  const drivableDecks: { vertices: Float32Array; indices: Uint32Array }[] = [];
+  const wallBoxes: StaticBoxCollider[] = [];
+  const wallCylinders: StaticCylinderCollider[] = [];
+
+  const localToWorldPos = (
+    origin: THREE.Vector3,
+    yaw: number,
+    lx: number,
+    ly: number,
+    lz: number
+  ): [number, number, number] => {
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    return [
+      origin.x + lx * cosY + lz * sinY,
+      origin.y + ly,
+      origin.z - lx * sinY + lz * cosY,
+    ];
+  };
+
+  const addLocalDeckQuad = (
+    origin: THREE.Vector3,
+    yaw: number,
+    x0: number,
+    x1: number,
+    z0: number,
+    z1: number,
+    yOff: number
+  ): void => {
+    const p00 = localToWorldPos(origin, yaw, x0, yOff, z0);
+    const p10 = localToWorldPos(origin, yaw, x1, yOff, z0);
+    const p11 = localToWorldPos(origin, yaw, x1, yOff, z1);
+    const p01 = localToWorldPos(origin, yaw, x0, yOff, z1);
+    drivableDecks.push({
+      vertices: new Float32Array([...p00, ...p10, ...p11, ...p01]),
+      indices: new Uint32Array([0, 2, 1, 0, 3, 2]),
+    });
+  };
+
+  const addLocalWallBox = (
+    origin: THREE.Vector3,
+    yaw: number,
+    lx: number,
+    ly: number,
+    lz: number,
+    hx: number,
+    hy: number,
+    hz: number,
+    extraYaw = 0
+  ): void => {
+    wallBoxes.push({
+      center: localToWorldPos(origin, yaw, lx, ly, lz),
+      rotationY: yaw + extraYaw,
+      halfExtents: [hx, hy, hz],
+    });
+  };
+
+  // Start Petrol Pump sits cleanly on the open valley shoulder beside the uphill launch lane (~81 m from road start)
+  const startStationIdx = Math.min(splinePoints.length - 10, 14);
+  const spCurr = splinePoints[startStationIdx];
+  const spPrev = splinePoints[Math.max(0, startStationIdx - 2)];
+  const spNext = splinePoints[Math.min(splinePoints.length - 1, startStationIdx + 2)];
+  const startTangent = new THREE.Vector3(spNext[0] - spPrev[0], 0, spNext[2] - spPrev[2]).normalize();
+  const startYaw = Math.atan2(startTangent.x, startTangent.z);
+  const startLocalX = new THREE.Vector3(Math.cos(startYaw), 0, -Math.sin(startYaw));
+  const startGradePitch = Math.atan2(
+    spNext[1] - spPrev[1],
+    Math.max(1e-3, Math.hypot(spNext[0] - spPrev[0], spNext[2] - spPrev[2]))
+  );
+
+  // Align apron inner edge (local X = +5.50 m) flush with scaled uphill outer shoulder (+8.5 * MAP_SCALE = 12.325 m)
+  const scaledOuterEdge = 8.5 * MAP_SCALE;
+  const pumpLatShift = scaledOuterEdge - 5.50;
+  const pumpShoulderX = spCurr[0] + startLocalX.x * (scaledOuterEdge - 0.8);
+  const pumpShoulderZ = spCurr[2] + startLocalX.z * (scaledOuterEdge - 0.8);
+  const startGroundY = raycastRoadSurfaceY(pumpShoulderX, spCurr[1], pumpShoulderZ);
+
+  const startPumpOrigin = new THREE.Vector3(
+    spCurr[0] + startLocalX.x * pumpLatShift,
+    startGroundY,
+    spCurr[2] + startLocalX.z * pumpLatShift
+  );
+
+  const startPumpGroup = startPumpGltf.scene;
+  startPumpGroup.name = 'Landmark_E75_Start_Pump';
+  startPumpGroup.scale.setScalar(1.0); // Real 1:1 meters for the R34!
+  startPumpGroup.position.copy(startPumpOrigin);
+  startPumpGroup.rotation.set(0, startYaw, 0, 'YXZ');
+
+  // Deep mountain retaining masonry foundation below the outer slope so zero corner floats on steep terrain
+  const pumpSubBase = new THREE.Mesh(
+    new THREE.BoxGeometry(16.4, 14.0, 27.8),
+    stoneWallMat
+  );
+  pumpSubBase.position.set(13.75, -8.8, 0.0);
+  startPumpGroup.add(pumpSubBase);
+
+  startPumpGroup.traverse((node) => {
+    node.updateMatrix();
+    node.matrixAutoUpdate = false;
+    if (!(node instanceof THREE.Mesh)) return;
+    node.castShadow = !isMobile;
+    node.receiveShadow = !isMobile;
+    node.frustumCulled = true;
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    for (const m of mats) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        m.envMapIntensity = 0.65;
+      }
+      enforceTextureAnisotropy(m, aniso);
+    }
+  });
+  scene.add(startPumpGroup);
+  chunkStreamer.registerChunkObject(0, startPumpGroup, 450);
+
+  // Group 1 drivable concrete forecourt floor + smooth shoulder transition ramp
+  addLocalDeckQuad(startPumpOrigin, startYaw, 4.4, 22.1, -14.2, 14.2, 0.02);
+
+  // Group 2 solid colliders for Petrol Pump canopy columns, 2 fuel islands, Chai Mart, Price Pylon & outer retaining edge
+  addLocalWallBox(startPumpOrigin, startYaw, 8.6, 1.15, 0.0, 0.62, 1.25, 5.35);   // Inner Fuel Island + 2 pumps + bollards
+  addLocalWallBox(startPumpOrigin, startYaw, 14.2, 1.15, 0.0, 0.62, 1.25, 5.35);  // Outer Fuel Island + 2 pumps + bollards
+  for (const cx of [8.6, 14.2]) {
+    for (const cz of [-4.2, 4.2]) {
+      addLocalWallBox(startPumpOrigin, startYaw, cx, 2.4, cz, 0.32, 2.45, 0.32);  // 4 Canopy columns
+    }
+  }
+  addLocalWallBox(startPumpOrigin, startYaw, 19.45, 2.0, 0.0, 2.58, 2.1, 6.08);   // Mountain Tuck Shop / Chai Mart
+  addLocalWallBox(startPumpOrigin, startYaw, 7.10, 3.5, -12.20, 0.94, 3.6, 0.38); // 7 m Roadside Price Pylon
+  // Outer perimeter safety walls around back/ends of forecourt so player cannot drive off the hillside
+  addLocalWallBox(startPumpOrigin, startYaw, 22.1, 1.5, 0.0, 0.35, 1.8, 14.2);
+  addLocalWallBox(startPumpOrigin, startYaw, 14.8, 1.5, -14.1, 7.2, 1.8, 0.35);
+  addLocalWallBox(startPumpOrigin, startYaw, 14.8, 1.5, 14.1, 7.2, 1.8, 0.35);
+
+  const pumpWallGapRange: [number, number] = [
+    Math.max(2, startStationIdx - 3),
+    Math.min(splinePoints.length - 6, startStationIdx + 3),
+  ];
+
+  // Position R34's launch spawn cleanly in the uphill launch lane beside the Petrol Pump forecourt!
+  const launchX = spCurr[0] + startLocalX.x * (scaledOuterEdge * 0.52) - startTangent.x * 6.5;
+  const launchZ = spCurr[2] + startLocalX.z * (scaledOuterEdge * 0.52) - startTangent.z * 6.5;
+  const launchGroundY = raycastRoadSurfaceY(launchX, spCurr[1], launchZ);
+  placements.uphillSpawn = {
+    position: [launchX, launchGroundY + 0.06, launchZ],
+    yaw: startYaw,
+    pitch: startGradePitch,
+  };
+
+  // =========================================================================
+  // 3. END FINISH ARCH & MURREE OVERLOOK PLAZA (`e75_end_plaza.glb` at 1.0x real meters)
+  // =========================================================================
+  const endStationIdx = splinePoints.length - 3;
+  const epCurr = splinePoints[endStationIdx];
+  const epPrev = splinePoints[Math.max(0, endStationIdx - 4)];
+  const epNext = splinePoints[Math.min(splinePoints.length - 1, endStationIdx + 2)];
+  const endTangent = new THREE.Vector3(epNext[0] - epPrev[0], 0, epNext[2] - epPrev[2]).normalize();
+  const endYaw = Math.atan2(endTangent.x, endTangent.z);
+  const endLocalX = new THREE.Vector3(Math.cos(endYaw), 0, -Math.sin(endYaw));
+
+  // Center the 14.58 m Finish Gantry & 26 m Turnaround Plaza squarely over the uphill carriageway (+6.38 m)
+  const uphillMidX = scaledOuterEdge * 0.52;
+  const endAnchorX = epCurr[0] + endLocalX.x * uphillMidX;
+  const endAnchorZ = epCurr[2] + endLocalX.z * uphillMidX;
+  const endGroundY = raycastRoadSurfaceY(
+    endAnchorX - endTangent.x * 2.5,
+    epCurr[1],
+    endAnchorZ - endTangent.z * 2.5
+  );
+  const endPlazaOrigin = new THREE.Vector3(endAnchorX, endGroundY, endAnchorZ);
+
+  const endPlazaGroup = endPlazaGltf.scene;
+  endPlazaGroup.name = 'Landmark_E75_End_Plaza';
+  endPlazaGroup.scale.setScalar(1.0); // Real 1:1 meters for the R34!
+  endPlazaGroup.position.copy(endPlazaOrigin);
+  endPlazaGroup.rotation.set(0, endYaw, 0, 'YXZ');
+
+  // Deep dark-stone mountain cliff masonry foundation skirt beneath turnaround plaza so zero void gap appears
+  const plazaSubDisc = new THREE.Mesh(
+    new THREE.CylinderGeometry(13.0, 14.2, 16.0, 16),
+    stoneWallMat
+  );
+  plazaSubDisc.position.set(0, -9.8, 21.0);
+  endPlazaGroup.add(plazaSubDisc);
+
+  const plazaSubNeck = new THREE.Mesh(
+    new THREE.BoxGeometry(15.2, 16.0, 19.0),
+    stoneWallMat
+  );
+  plazaSubNeck.position.set(0, -9.8, 10.5);
+  endPlazaGroup.add(plazaSubNeck);
+
+  endPlazaGroup.traverse((node) => {
+    node.updateMatrix();
+    node.matrixAutoUpdate = false;
+    if (!(node instanceof THREE.Mesh)) return;
+    node.castShadow = !isMobile;
+    node.receiveShadow = !isMobile;
+    node.frustumCulled = true;
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    for (const m of mats) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        m.envMapIntensity = 0.62;
+      }
+      enforceTextureAnisotropy(m, aniso);
+    }
+  });
+  scene.add(endPlazaGroup);
+  chunkStreamer.registerChunkObject(chunkCount - 1, endPlazaGroup, 500);
+
+  // Group 1 Drivable Turnaround Plaza Deck Trimesh (entry neck Z=-3..+21 + 26 m diameter semicircular deck Z=+21..+34)
+  {
+    const deckVerts: number[] = [];
+    const deckIdx: number[] = [];
+    const yDeck = 0.015;
+
+    // Fan around plaza center (0, yDeck, 18.0) covering the full outer polygon cleanly
+    const centerWorld = localToWorldPos(endPlazaOrigin, endYaw, 0, yDeck, 18.0);
+    deckVerts.push(...centerWorld);
+
+    const rimLocal: [number, number][] = [
+      [-7.4, -3.5],
+      [7.4, -3.5],
+      [8.8, 8.5],
+      [11.4, 14.8],
+    ];
+    const segs = 16;
+    for (let i = 0; i <= segs; i++) {
+      const ang = Math.PI * (i / segs); // 0 (+X) -> PI (-X) through +PI/2 (+Z far rim)
+      rimLocal.push([13.0 * Math.cos(ang), 21.0 + 13.0 * Math.sin(ang)]);
+    }
+    rimLocal.push([-11.4, 14.8], [-8.8, 8.5]);
+
+    for (const [rx, rz] of rimLocal) {
+      deckVerts.push(...localToWorldPos(endPlazaOrigin, endYaw, rx, yDeck, rz));
+    }
+    const rimCount = rimLocal.length;
+    for (let i = 0; i < rimCount; i++) {
+      const a = 1 + i;
+      const b = 1 + ((i + 1) % rimCount);
+      // Upward-facing winding (+Y)
+      deckIdx.push(0, b, a);
+    }
+    drivableDecks.push({
+      vertices: new Float32Array(deckVerts),
+      indices: new Uint32Array(deckIdx),
+    });
+
+    // Group 2 Curved Stone Parapet Rim Barrier Wall Colliders wrapping full perimeter (i=1..rimCount-1; i=0 is open entry)
+    for (let i = 1; i < rimCount; i++) {
+      const p0 = rimLocal[i];
+      const p1 = rimLocal[(i + 1) % rimCount];
+      const mx = (p0[0] + p1[0]) * 0.5;
+      const mz = (p0[1] + p1[1]) * 0.5;
+      const dx = p1[0] - p0[0];
+      const dz = p1[1] - p0[1];
+      const segLen = Math.hypot(dx, dz);
+      const segYaw = Math.atan2(dx, dz);
+      addLocalWallBox(endPlazaOrigin, endYaw, mx, 1.35, mz, 0.35, 1.6, segLen * 0.52, segYaw);
+    }
+  }
+
+  // Group 2 Obstacles at End Plaza: Center Planter Island Cylinder, 2 Gantry Legs, Viewing Gazebo
+  wallCylinders.push({
+    center: localToWorldPos(endPlazaOrigin, endYaw, 0.0, 1.3, 19.5),
+    halfHeight: 1.5,
+    radius: 4.25,
+  });
+  addLocalWallBox(endPlazaOrigin, endYaw, -7.60, 2.8, 0.0, 0.45, 3.0, 0.48); // Left NHA Gantry Leg
+  addLocalWallBox(endPlazaOrigin, endYaw, 7.60, 2.8, 0.0, 0.45, 3.0, 0.48);  // Right NHA Gantry Leg
+  addLocalWallBox(endPlazaOrigin, endYaw, 8.5, 1.8, 28.6, 2.4, 2.0, 2.0, Math.PI * 0.25); // Viewing Gazebo
+
+  const endWallCutoffIndex = Math.max(20, endStationIdx - 2);
+
+  const landmarkPhysics: LandmarkPhysicsData = {
+    drivableDecks,
+    wallBoxes,
+    wallCylinders,
+    pumpWallGapRange,
+    endWallCutoffIndex,
+    finishGantryPos: [endPlazaOrigin.x, endPlazaOrigin.y, endPlazaOrigin.z],
+    finishGantryForward: [endTangent.x, 0, endTangent.z],
+  };
+
+  // Starting Bay rear barricade sits cleanly behind the petrol pump spawn
   const startingBay = buildStartingBay(placements.uphillSpawn, splinePoints, aniso);
   startingBay.group.traverse((o) => {
     if (o instanceof THREE.Mesh) {
@@ -711,16 +1132,31 @@ export async function loadE75World(
   const valleyVista = new ValleyVista(isMobile);
   scene.add(valleyVista.group);
 
-  let roadCollider: TrimeshBuffer = { vertices: new Float32Array(0), indices: new Uint32Array(0) };
-  colliderGltf.scene.updateMatrixWorld(true);
-  colliderGltf.scene.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) return;
-    if (child.name.includes('Collider_Road')) {
-      roadCollider = extractMeshTrimesh(child);
-    } else if (!child.name.includes('Collider_Walls') && roadCollider.vertices.length === 0) {
-      roadCollider = extractMeshTrimesh(child);
+  // Helper to filter out trees/rocks/guardrail posts overlapping Start Petrol Pump or End Overlook Plaza footprints
+  const isInsideLandmarkExclusion = (pos: [number, number, number]): boolean => {
+    // Check Start Petrol Pump footprint (local X in [4.5..24.0], local Z in [-16.0..+16.0])
+    const dpX = pos[0] - startPumpOrigin.x;
+    const dpZ = pos[2] - startPumpOrigin.z;
+    const cosS = Math.cos(-startYaw);
+    const sinS = Math.sin(-startYaw);
+    const lpx = dpX * cosS + dpZ * sinS;
+    const lpz = -dpX * sinS + dpZ * cosS;
+    if (lpx > 4.2 && lpx < 24.5 && Math.abs(lpz) < 16.0) {
+      return true;
     }
-  });
+
+    // Check End Overlook Plaza footprint (local X in [-15..+15], local Z in [-3..+36])
+    const deX = pos[0] - endPlazaOrigin.x;
+    const deZ = pos[2] - endPlazaOrigin.z;
+    const cosE = Math.cos(-endYaw);
+    const sinE = Math.sin(-endYaw);
+    const lex = deX * cosE + deZ * sinE;
+    const lez = -deX * sinE + deZ * cosE;
+    if (lez > -3.5 && lez < 36.5 && Math.abs(lex) < 15.5) {
+      return true;
+    }
+    return false;
+  };
 
   propsGltf.scene.updateMatrixWorld(true);
   const propChunkGroups: THREE.Group[] = [];
@@ -837,6 +1273,7 @@ export async function loadE75World(
     const buckets: PlacementTransform[][] = Array.from({ length: chunkCount }, () => []);
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
+      if (isInsideLandmarkExclusion(item.position)) continue;
       const ci = Math.max(0, Math.min(chunkCount - 1, item.chunkIndex ?? 0));
       buckets[ci].push(item);
     }
@@ -931,6 +1368,7 @@ export async function loadE75World(
   return {
     placements,
     roadCollider,
+    landmarkPhysics,
     wetAsphaltUniforms,
     mountainUniforms,
     foliageShaders,

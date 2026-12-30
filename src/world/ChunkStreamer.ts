@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SpawnDirection } from '../types';
+import { MAP_SCALE, SpawnDirection } from '../types';
 
 export interface ActiveChunkWindow {
   currentChunk: number;
@@ -12,6 +12,7 @@ interface SpatialChunkEntry {
   obj: THREE.Object3D;
   chunkIndex: number;
   boundingSphere: THREE.Sphere;
+  customMaxDist?: number;
 }
 
 /**
@@ -58,7 +59,11 @@ export class ChunkStreamer {
     };
   }
 
-  public registerChunkObject(chunkIndex: number, obj: THREE.Object3D): void {
+  public registerChunkObject(
+    chunkIndex: number,
+    obj: THREE.Object3D,
+    customMaxDist?: number
+  ): void {
     const idx = Math.max(0, Math.min(this.chunkCount - 1, chunkIndex));
     obj.updateWorldMatrix(true, true);
     this.tmpBox.setFromObject(obj);
@@ -66,10 +71,10 @@ export class ChunkStreamer {
     if (!this.tmpBox.isEmpty()) {
       this.tmpBox.getBoundingSphere(sphere);
     } else {
-      // Fallback sphere anchored at spline chunk midpoint
+      const stationStep = 4.0 * MAP_SCALE;
       const midStation = Math.min(
         this.splinePoints.length - 1,
-        Math.max(0, Math.floor(((idx + 0.5) * this.chunkSize) / 4.0))
+        Math.max(0, Math.floor(((idx + 0.5) * this.chunkSize) / stationStep))
       );
       const p = this.splinePoints[midStation] ?? [0, 0, 0];
       sphere.set(new THREE.Vector3(p[0], p[1], p[2]), this.chunkSize * 0.65);
@@ -79,6 +84,7 @@ export class ChunkStreamer {
       obj,
       chunkIndex: idx,
       boundingSphere: sphere,
+      customMaxDist,
     });
   }
 
@@ -129,7 +135,7 @@ export class ChunkStreamer {
       }
 
       this.lastSplineIdx = bestIdx;
-      const sMeters = bestIdx * 4.0;
+      const sMeters = bestIdx * (4.0 * MAP_SCALE);
       const currentChunk = Math.max(
         0,
         Math.min(this.chunkCount - 1, Math.floor(sMeters / this.chunkSize))
@@ -156,7 +162,7 @@ export class ChunkStreamer {
     this.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
 
-    const maxDrawDist = isMobile ? 280 : 420;
+    const defaultMaxDrawDist = isMobile ? 320 : 480;
     let minVis = this.chunkCount - 1;
     let maxVis = 0;
 
@@ -164,17 +170,18 @@ export class ChunkStreamer {
       const entry = this.entries[i];
       const sphere = entry.boundingSphere;
       const r = sphere.radius;
+      const maxDrawDist = entry.customMaxDist ?? defaultMaxDrawDist;
 
       this.toChunk.subVectors(sphere.center, this.camPos);
       const forwardDot = this.toChunk.dot(this.camForward);
 
       // 1. Behind camera check
-      if (forwardDot < -r - 12.0) {
+      if (forwardDot < -r - 14.0) {
         entry.obj.visible = false;
         continue;
       }
 
-      // 2. Active draw-distance check
+      // 2. Active draw-distance check (custom landmark limit or active chunk limit)
       const dist = this.toChunk.length();
       if (dist > maxDrawDist + r) {
         entry.obj.visible = false;

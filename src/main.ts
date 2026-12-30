@@ -66,6 +66,19 @@ async function bootstrap(): Promise<void> {
   let latestTelemetry: VehicleTelemetry | null = null;
   let smoothedFps = 60;
 
+  // Run Timer & Finish Gantry trigger state
+  let runState: 'ready' | 'running' | 'finished' = 'ready';
+  let runElapsedSec = 0;
+  let runTopSpeedKmh = 0;
+
+  const resetRunTimer = (): void => {
+    runState = 'ready';
+    runElapsedSec = 0;
+    runTopSpeedKmh = 0;
+    hud.hideFinishBanner();
+    hud.updateRunTimer(0, 'ready');
+  };
+
   const getActiveStartSpawn = () => {
     if (!worldData) {
       return { position: [0, 0.2, 0] as [number, number, number], yaw: 0, pitch: 0 };
@@ -93,6 +106,7 @@ async function bootstrap(): Promise<void> {
         cameraRig.resetSnap();
         worldData?.chunkStreamer.forceFullRescan();
       }
+      resetRunTimer();
       return spawnDirection;
     },
     onRecoverInPlace: () => {
@@ -109,6 +123,7 @@ async function bootstrap(): Promise<void> {
         cameraRig.resetSnap();
         worldData?.chunkStreamer.forceFullRescan();
       }
+      resetRunTimer();
     },
     onCycleCamera: () => {
       carAudio.init();
@@ -149,6 +164,19 @@ async function bootstrap(): Promise<void> {
     onDriveStart: () => {
       carAudio.init();
     },
+    onFinishFreeRoam: () => {
+      carAudio.init();
+    },
+    onFinishRestart: () => {
+      carAudio.init();
+      spawnDirection = 'uphill';
+      if (physics) {
+        physics.resetToSpawn(getActiveStartSpawn(), true);
+        cameraRig.resetSnap();
+        worldData?.chunkStreamer.forceFullRescan();
+      }
+      resetRunTimer();
+    },
   });
 
   const maxAniso = sceneManager.getMaxAnisotropy();
@@ -173,6 +201,7 @@ async function bootstrap(): Promise<void> {
     worldData.roadCollider,
     splinePoints,
     worldData.startingBay.collider,
+    worldData.landmarkPhysics,
     worldData.heroCar,
     worldData.placements.splineSamples,
     worldData.placements.uphillSpawn,
@@ -193,6 +222,7 @@ async function bootstrap(): Promise<void> {
       physics?.resetToSpawn(getActiveStartSpawn(), true);
       cameraRig.resetSnap();
       worldData?.chunkStreamer.forceFullRescan();
+      resetRunTimer();
     },
     onToggleSpawn: () => hud.handleSpawnToggle(),
     onCycleCamera: () => hud.handleCameraCycle(),
@@ -377,6 +407,35 @@ async function bootstrap(): Promise<void> {
 
     carAudio.update(dt, telemetry, false);
     hud.updateTelemetry(telemetry);
+
+    // Run Timer & End Finish Gantry Crossing Check (auto-starts on acceleration from Petrol Pump)
+    if (runState === 'ready') {
+      if (telemetry.throttle > 0.05 || telemetry.speedKmh > 4.0) {
+        runState = 'running';
+      }
+    }
+    if (runState === 'running') {
+      runElapsedSec += rawDt;
+      if (telemetry.speedKmh > runTopSpeedKmh) {
+        runTopSpeedKmh = telemetry.speedKmh;
+      }
+
+      const [gx, gy, gz] = worldData.landmarkPhysics.finishGantryPos;
+      const [fx, , fz] = worldData.landmarkPhysics.finishGantryForward;
+      const dx = carPos.x - gx;
+      const dy = carPos.y - gy;
+      const dz = carPos.z - gz;
+      const alongFwd = dx * fx + dz * fz;
+      const lateral = Math.abs(dx * -fz + dz * fx);
+
+      if (Math.abs(alongFwd) < 9.0 && lateral < 10.5 && Math.abs(dy) < 8.0) {
+        runState = 'finished';
+        hud.updateRunTimer(runElapsedSec, 'finished');
+        hud.showFinishBanner(runElapsedSec, runTopSpeedKmh);
+      } else {
+        hud.updateRunTimer(runElapsedSec, 'running');
+      }
+    }
 
     // 6. Direct native MSAA render (zero EffectComposer overhead by default, zero mirror render pass!)
     sceneManager.render(dt);

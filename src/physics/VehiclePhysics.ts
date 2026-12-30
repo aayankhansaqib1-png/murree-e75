@@ -3,6 +3,8 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import { HeroCarRig, TrimeshBuffer } from '../world/WorldLoader';
 import { StartingBayColliderBox } from '../world/StartingBay';
 import {
+  LandmarkPhysicsData,
+  MAP_SCALE,
   PhysicsTuningParams,
   SpawnDirection,
   SpawnPoint,
@@ -53,21 +55,25 @@ const WHEEL_RAYCAST_GROUPS = (MASK_CHASSIS << 16) | MASK_ROAD;
 
 /**
  * Programmatically builds continuous 3.5 m tall, 0.6 m thick barrier wall trimeshes
- * along left shoulder (-8.5 m), right shoulder (+8.5 m), and center divider (0 m)
- * directly from `splinePoints` in `e75_placements.json`.
+ * along scaled left shoulder (-8.5 * MAP_SCALE), right shoulder (+8.5 * MAP_SCALE), and center divider (0 m)
+ * directly from scaled `splinePoints`, leaving an open drive-in gap at the Start Petrol Pump forecourt
+ * and terminating cleanly before the End Overlook Turnaround Plaza!
  */
 function buildSplineWallColliderTrimesh(
-  splinePoints: [number, number, number][]
+  splinePoints: [number, number, number][],
+  pumpWallGapRange: [number, number],
+  endWallCutoffIndex: number
 ): TrimeshBuffer {
-  const n = splinePoints.length;
+  const n = Math.min(splinePoints.length, Math.max(2, endWallCutoffIndex + 1));
   if (n < 2) {
     return { vertices: new Float32Array(0), indices: new Uint32Array(0) };
   }
 
+  const scaledOuter = 8.5 * MAP_SCALE;
   const wallOffsets = [
-    { u: -8.5, halfThick: 0.30 },
-    { u: 8.5, halfThick: 0.30 },
-    { u: 0.0, halfThick: 0.30 },
+    { u: -scaledOuter, halfThick: 0.30, isUphillOuter: true },
+    { u: scaledOuter, halfThick: 0.30, isUphillOuter: false },
+    { u: 0.0, halfThick: 0.30 * MAP_SCALE, isUphillOuter: false },
   ];
   const yBot = -0.6;
   const yTop = 3.0;
@@ -87,6 +93,8 @@ function buildSplineWallColliderTrimesh(
     rightZ[i] = fx / len;
   }
 
+  const [gapStart, gapEnd] = pumpWallGapRange;
+
   for (const wall of wallOffsets) {
     const baseVertex = verts.length / 3;
     for (let i = 0; i < n; i++) {
@@ -103,6 +111,10 @@ function buildSplineWallColliderTrimesh(
     }
 
     for (let i = 0; i < n - 1; i++) {
+      // Open drive-in/drive-out forecourt gap across the Start Petrol Pump apron!
+      if (wall.isUphillOuter && i >= gapStart && i < gapEnd) {
+        continue;
+      }
       const r0 = baseVertex + i * 4;
       const r1 = baseVertex + (i + 1) * 4;
       idxs.push(r0 + 0, r0 + 1, r1 + 1, r0 + 0, r1 + 1, r1 + 0);
@@ -210,6 +222,7 @@ export class VehiclePhysics {
     roadCollider: TrimeshBuffer,
     splinePoints: [number, number, number][],
     startingBayCollider: StartingBayColliderBox,
+    landmarkPhysics: LandmarkPhysicsData,
     heroCar: HeroCarRig,
     splineSamples: [number, number, number, number, number, number][],
     initialSpawn: SpawnPoint,
@@ -217,7 +230,7 @@ export class VehiclePhysics {
   ): Promise<VehiclePhysics> {
     await RAPIER.init();
     const instance = new VehiclePhysics(heroCar, splineSamples, initialTuning);
-    instance.initWorld(roadCollider, splinePoints, startingBayCollider, initialSpawn);
+    instance.initWorld(roadCollider, splinePoints, startingBayCollider, landmarkPhysics, initialSpawn);
     return instance;
   }
 
@@ -225,6 +238,7 @@ export class VehiclePhysics {
     roadCollider: TrimeshBuffer,
     splinePoints: [number, number, number][],
     startingBayCollider: StartingBayColliderBox,
+    landmarkPhysics: LandmarkPhysicsData,
     spawn: SpawnPoint
   ): void {
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
@@ -232,15 +246,28 @@ export class VehiclePhysics {
 
     const staticBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
 
-    // 1. Collision Group 1 (0x0001): Drivable Asphalt Trimesh
+    // 1. Collision Group 1 (0x0001): Scaled Drivable Asphalt Trimesh + Petrol Forecourt & Overlook Plaza Decks
     const roadDesc = RAPIER.ColliderDesc.trimesh(roadCollider.vertices, roadCollider.indices)
       .setFriction(1.0)
       .setRestitution(0.0)
       .setCollisionGroups(GROUPS_ROAD);
     this.world.createCollider(roadDesc, staticBody);
 
-    // 2. Collision Group 2 (0x0002): Continuous 3.5 m tall, 0.6 m thick barrier walls (friction 0.15, restitution 0.05)
-    const wallMesh = buildSplineWallColliderTrimesh(splinePoints);
+    for (const deck of landmarkPhysics.drivableDecks) {
+      if (deck.vertices.length === 0 || deck.indices.length === 0) continue;
+      const deckDesc = RAPIER.ColliderDesc.trimesh(deck.vertices, deck.indices)
+        .setFriction(1.0)
+        .setRestitution(0.0)
+        .setCollisionGroups(GROUPS_ROAD);
+      this.world.createCollider(deckDesc, staticBody);
+    }
+
+    // 2. Collision Group 2 (0x0002): Scaled Continuous Barrier Walls (open at Petrol Pump forecourt & End Overlook)
+    const wallMesh = buildSplineWallColliderTrimesh(
+      splinePoints,
+      landmarkPhysics.pumpWallGapRange,
+      landmarkPhysics.endWallCutoffIndex
+    );
     if (wallMesh.vertices.length > 0) {
       const wallDesc = RAPIER.ColliderDesc.trimesh(wallMesh.vertices, wallMesh.indices)
         .setFriction(0.15)
@@ -249,6 +276,36 @@ export class VehiclePhysics {
         .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
         .setCollisionGroups(GROUPS_WALLS);
       this.world.createCollider(wallDesc, staticBody);
+    }
+
+    // 2b. Collision Group 2: Solid Obstacle & Parapet Wall Colliders for Start Petrol Pump & End Overlook Plaza
+    const wallQuat = new THREE.Quaternion();
+    for (const box of landmarkPhysics.wallBoxes) {
+      wallQuat.setFromAxisAngle(this.worldUp, box.rotationY);
+      const desc = RAPIER.ColliderDesc.cuboid(
+        box.halfExtents[0],
+        box.halfExtents[1],
+        box.halfExtents[2]
+      )
+        .setTranslation(box.center[0], box.center[1], box.center[2])
+        .setRotation({ x: wallQuat.x, y: wallQuat.y, z: wallQuat.z, w: wallQuat.w })
+        .setFriction(0.15)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setCollisionGroups(GROUPS_WALLS);
+      this.world.createCollider(desc, staticBody);
+    }
+
+    for (const cyl of landmarkPhysics.wallCylinders) {
+      const desc = RAPIER.ColliderDesc.cylinder(cyl.halfHeight, cyl.radius)
+        .setTranslation(cyl.center[0], cyl.center[1], cyl.center[2])
+        .setFriction(0.15)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setCollisionGroups(GROUPS_WALLS);
+      this.world.createCollider(desc, staticBody);
     }
 
     // 3. Collision Group 2 (0x0002): 4 m tall Solid Rear Starting-Bay Barricade Collider
@@ -492,12 +549,12 @@ export class VehiclePhysics {
     const leftX = Math.cos(uphillYaw);
     const leftZ = -Math.sin(uphillYaw);
     const laneSign = direction === 'uphill' ? 1.0 : -1.0;
-    const laneOffset = 4.25 * laneSign;
+    const laneOffset = 4.25 * MAP_SCALE * laneSign;
 
     const spawnYaw = direction === 'uphill' ? uphillYaw : uphillYaw + Math.PI;
     const gradeAngle = Math.atan((gradePct / 100.0) * (direction === 'uphill' ? 1.0 : -1.0));
 
-    this.distanceMeters = direction === 'uphill' ? sMeters : Math.max(0, 6510 - sMeters);
+    this.distanceMeters = direction === 'uphill' ? sMeters : Math.max(0, 6510 * MAP_SCALE - sMeters);
 
     this.resetToSpawn(
       {

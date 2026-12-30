@@ -183,11 +183,11 @@ export class ValleyVista {
     };
     pineMat.customProgramCacheKey = () => 'e75-murree-sector-pines-v7';
 
-    // Fit cleanly inside camera.far (mobile: 450 m, desktop: 700 m) with lush forested Murree hills!
+    // Fit cleanly inside camera.far (mobile: 450 m, desktop: 700 m) widened proportionally for MAP_SCALE
     const sectorCount = 8;
-    const innerR = isMobile ? 270 : 390;
-    const outerR = isMobile ? 395 : 580;
-    const peakHeight = isMobile ? 105 : 155;
+    const innerR = isMobile ? 285 : 430;
+    const outerR = isMobile ? 415 : 640;
+    const peakHeight = isMobile ? 115 : 175;
     const baseY = -36;
     const segsPerSector = isMobile ? 10 : 14;
     const depthSegs = 5;

@@ -20,6 +20,8 @@ export interface HudCallbacks {
   onVirtualControl: (control: VirtualControlKey, active: boolean) => void;
   onVirtualThrottle: (value: number) => void;
   onDriveStart?: () => void;
+  onFinishFreeRoam?: () => void;
+  onFinishRestart?: () => void;
 }
 
 const DIAL_MAX_RPM = 10000;
@@ -118,6 +120,11 @@ export class HudController {
   private readonly drawerInstallWrap: HTMLElement;
   private readonly btnDrawerInstall: HTMLButtonElement;
   private readonly btnPortraitFullscreen: HTMLButtonElement;
+  private readonly timerPillEl: HTMLElement;
+  private readonly timerValEl: HTMLElement;
+  private readonly finishOverlayEl: HTMLElement;
+  private readonly finishTimeEl: HTMLElement;
+  private readonly finishTopSpeedEl: HTMLElement;
   private readonly profilerEl: HTMLElement;
   private readonly pwaInstall = new PwaInstallController();
 
@@ -201,6 +208,38 @@ export class HudController {
       <!-- Unobtrusive Top-Left Live Micro-Profiler Pill (P key, default ON for testing) -->
       <div class="e75-profiler-pill" id="e75-profiler" title="Press P to toggle profiler">
         -- FPS | -- ms | Phys -- ms | -- DC | --k Tris
+      </div>
+
+      <!-- Compact Frosted-Glass Top-Center Run Timer Pill -->
+      <div class="e75-timer-pill" id="e75-timer-pill" aria-label="Run Timer">
+        <span class="e75-timer-dot"></span>
+        <span class="e75-timer-val" id="e75-timer-val">00:00.00</span>
+      </div>
+
+      <!-- E-75 Run Complete Frosted-Glass Finish Banner -->
+      <div class="e75-finish-overlay" id="e75-finish-overlay" role="dialog" aria-modal="true" aria-label="E-75 Run Complete">
+        <div class="e75-finish-card">
+          <div class="e75-finish-tag">GHORA GALI OVERLOOK // FINISH</div>
+          <h2 class="e75-finish-title">E-75 RUN COMPLETE</h2>
+          <div class="e75-finish-stats">
+            <div class="e75-finish-stat">
+              <div class="e75-finish-stat-label">Run Time</div>
+              <div class="e75-finish-stat-val" id="e75-finish-time">00:00.00</div>
+            </div>
+            <div class="e75-finish-stat">
+              <div class="e75-finish-stat-label">Top Speed</div>
+              <div class="e75-finish-stat-val" id="e75-finish-topspeed">0 KM/H</div>
+            </div>
+          </div>
+          <div class="e75-finish-actions">
+            <button type="button" class="e75-finish-btn e75-finish-btn-secondary" id="btn-finish-freeroam">
+              Free Roam
+            </button>
+            <button type="button" class="e75-finish-btn e75-finish-btn-primary" id="btn-finish-restart">
+              Restart at Petrol Pump
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Consolidated Top-Left Minimal Utility Icon Row (all 7 controls in one tight horizontal strip) -->
@@ -552,7 +591,25 @@ export class HudController {
     this.drawerInstallWrap = this.root.querySelector('#e75-drawer-install-wrap')!;
     this.btnDrawerInstall = this.root.querySelector('#btn-drawer-install')!;
     this.btnPortraitFullscreen = this.root.querySelector('#btn-portrait-fullscreen')!;
+    this.timerPillEl = this.root.querySelector('#e75-timer-pill')!;
+    this.timerValEl = this.root.querySelector('#e75-timer-val')!;
+    this.finishOverlayEl = this.root.querySelector('#e75-finish-overlay')!;
+    this.finishTimeEl = this.root.querySelector('#e75-finish-time')!;
+    this.finishTopSpeedEl = this.root.querySelector('#e75-finish-topspeed')!;
     this.profilerEl = this.root.querySelector('#e75-profiler')!;
+
+    const btnFinishFreeRoam = this.root.querySelector('#btn-finish-freeroam') as HTMLButtonElement;
+    const btnFinishRestart = this.root.querySelector('#btn-finish-restart') as HTMLButtonElement;
+    btnFinishFreeRoam.addEventListener('click', () => {
+      this.hideFinishBanner();
+      this.callbacks.onFinishFreeRoam?.();
+      btnFinishFreeRoam.blur();
+    });
+    btnFinishRestart.addEventListener('click', () => {
+      this.hideFinishBanner();
+      this.callbacks.onFinishRestart?.();
+      btnFinishRestart.blur();
+    });
 
     const btnRecover = this.root.querySelector('#btn-recover') as HTMLButtonElement;
 
@@ -1074,6 +1131,30 @@ export class HudController {
     if (!this.profilerVisible) return;
     const trisK = (triangles / 1000).toFixed(1);
     this.profilerEl.textContent = `${Math.round(fps)} FPS | ${frameMs.toFixed(1)} ms | Phys ${physMs.toFixed(2)} ms | ${drawCalls} DC | ${trisK}k Tris`;
+  }
+
+  private formatRunTime(seconds: number): string {
+    const safe = Math.max(0, seconds);
+    const mins = Math.floor(safe / 60);
+    const secs = Math.floor(safe % 60);
+    const cs = Math.floor((safe - Math.floor(safe)) * 100);
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+  }
+
+  public updateRunTimer(seconds: number, state: 'ready' | 'running' | 'finished'): void {
+    this.timerValEl.textContent = this.formatRunTime(seconds);
+    this.timerPillEl.classList.toggle('is-running', state === 'running');
+    this.timerPillEl.classList.toggle('is-finished', state === 'finished');
+  }
+
+  public showFinishBanner(runSeconds: number, topSpeedKmh: number): void {
+    this.finishTimeEl.textContent = this.formatRunTime(runSeconds);
+    this.finishTopSpeedEl.textContent = `${Math.round(topSpeedKmh)} KM/H`;
+    this.finishOverlayEl.classList.add('is-visible');
+  }
+
+  public hideFinishBanner(): void {
+    this.finishOverlayEl.classList.remove('is-visible');
   }
 
   public showMobileStartPrompt(): void {
