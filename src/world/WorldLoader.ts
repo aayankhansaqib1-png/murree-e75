@@ -11,21 +11,34 @@ import {
   MountainShaderUniforms,
 } from '../graphics/MountainMaterial';
 import { createHighwayHardwareMaterials } from '../graphics/HighwayMaterials';
-import { StreetlampBulbEntry } from '../graphics/SceneManager';
 import { ValleyVista } from './ValleyVista';
 import { ChunkStreamer } from './ChunkStreamer';
 import { buildStartingBay, StartingBayHandle } from './StartingBay';
+import { R34InteriorController } from '../car/R34Cluster';
+
+export interface WheelCornerRig {
+  /** Direct child of unscaled carVisualRoot (scale 1,1,1); positioned at local hub & rotates around Y for front steering */
+  steerPivot: THREE.Group;
+  /** Child of steerPivot at (0,0,0); rotates strictly around local +X for smooth tire + Nismo rim + disc spin */
+  spinPivot: THREE.Group;
+  /** Hub offset in unscaled carVisualRoot meter space (X/Z centered, lowest tire at Y=0) */
+  restOffset: THREE.Vector3;
+  /** Exact measured outer tire radius in meters */
+  radius: number;
+}
 
 export interface HeroCarRig {
+  /** Unscaled meter wrapper (scale strictly 1, 1, 1 — 1 unit = 1 real meter) */
   chassisRoot: THREE.Group;
-  wheels: [THREE.Object3D, THREE.Object3D, THREE.Object3D, THREE.Object3D]; // FL, FR, RL, RR
-  caliperCarriers: (THREE.Object3D | null)[]; // Non-spinning brake calipers anchored to hub height/steer
-  wheelRestOffsets: [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3];
-  wheelRadii: [number, number, number, number];
+  /** Complete R34 GT-R model normalized inside chassisRoot (visible in both Chase & Cockpit views) */
+  r34Model: THREE.Group;
+  wheelCorners: [WheelCornerRig, WheelCornerRig, WheelCornerRig, WheelCornerRig]; // FL, FR, RL, RR
+  /** Fitted convex-hull vertex cloud extracted directly from normalized R34 body meshes */
+  bodyHullPoints: Float32Array;
+  /** Real `red_glass` classic R34 quad round taillight materials */
   brakelightMaterials: THREE.MeshStandardMaterial[];
-  rearBounceLight: THREE.PointLight;
-  headlightSpots: [THREE.SpotLight, THREE.SpotLight];
-  mistCones: THREE.Mesh[];
+  /** Real R34 extracted steering wheel + hard-clamped 0.30x0.11 m Nismo cluster */
+  interior: R34InteriorController;
   hasSeparateWheels: boolean;
 }
 
@@ -43,7 +56,6 @@ export interface LoadedWorld {
   valleyVista: ValleyVista;
   chunkStreamer: ChunkStreamer;
   startingBay: StartingBayHandle;
-  streetlampBulbs: StreetlampBulbEntry[];
   heroCar: HeroCarRig;
 }
 
@@ -53,370 +65,477 @@ interface PrimitivePart {
   allowTint: boolean;
 }
 
-// Inspected exact node names inside public/models/rx7_fd.glb (VeilSide Fortune Mazda RX-7 FD)
-const RX7_WHEEL_NAMES = [
-  '3DWheel Front L',
-  '3DWheel Front R',
-  '3DWheel Rear L',
-  '3DWheel Rear R',
-] as const;
+// Wheel corner labels in strict unscaled carVisualRoot meter space (+Z forward, +X left, -X right)
+const WHEEL_CORNER_LABELS = ['Wheel_FL', 'Wheel_FR', 'Wheel_RL', 'Wheel_RR'] as const;
 
-const RX7_CALIPER_NAMES = [
-  'Calliper Front L_02',
-  'Calliper Front R_03',
-  'Calliper Rear L_04',
-  'Calliper Rear R_05',
-] as const;
+function enforceTextureAnisotropy(mat: THREE.Material, aniso: number): void {
+  const m = mat as unknown as Record<string, unknown>;
+  for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap']) {
+    const tex = m[key];
+    if (tex instanceof THREE.Texture) {
+      tex.anisotropy = aniso;
+      tex.needsUpdate = true;
+    }
+  }
+}
 
-function createVolumetricMistCone(): THREE.Mesh {
-  const length = 24;
-  const radius = 3.8;
-  const geo = new THREE.ConeGeometry(radius, length, 20, 1, true);
-  geo.translate(0, -length * 0.5, 0);
-  geo.rotateX(-Math.PI * 0.5);
+function upgradeToClearcoatMaterial(
+  src: THREE.MeshStandardMaterial,
+  clearcoat: number,
+  clearcoatRoughness: number,
+  envMapIntensity: number
+): THREE.MeshPhysicalMaterial {
+  if (src instanceof THREE.MeshPhysicalMaterial) {
+    src.clearcoat = clearcoat;
+    src.clearcoatRoughness = clearcoatRoughness;
+    src.envMapIntensity = envMapIntensity;
+    src.roughness = Math.min(0.24, Math.max(0.12, src.roughness));
+    src.needsUpdate = true;
+    return src;
+  }
 
-  const mat = new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending,
-    uniforms: {
-      uColor: { value: new THREE.Color(0xcce4ff) },
-      uIntensity: { value: 0.08 },
-    },
-    vertexShader: /* glsl */ `
-      varying vec3 vLocalPos;
-      varying vec3 vNormalView;
-      void main() {
-        vLocalPos = position;
-        vNormalView = normalize(normalMatrix * normal);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uColor;
-      uniform float uIntensity;
-      varying vec3 vLocalPos;
-      varying vec3 vNormalView;
-
-      void main() {
-        float distFrac = clamp(vLocalPos.z / 24.0, 0.0, 1.0);
-        float longFade = pow(1.0 - distFrac, 1.8) * smoothstep(0.0, 0.08, distFrac);
-        float fresnel = pow(abs(vNormalView.z), 1.65);
-        float alpha = longFade * fresnel * uIntensity;
-        gl_FragColor = vec4(uColor, alpha);
-      }
-    `,
+  const phys = new THREE.MeshPhysicalMaterial({
+    name: src.name,
+    color: src.color.clone(),
+    map: src.map,
+    normalMap: src.normalMap,
+    normalScale: src.normalScale.clone(),
+    roughnessMap: src.roughnessMap,
+    metalnessMap: src.metalnessMap,
+    aoMap: src.aoMap,
+    metalness: Math.max(0.35, src.metalness),
+    roughness: 0.16,
+    clearcoat,
+    clearcoatRoughness,
+    envMapIntensity,
   });
-
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.renderOrder = 5;
-  return mesh;
+  return phys;
 }
 
 function extractMeshTrimesh(mesh: THREE.Mesh): TrimeshBuffer {
-  const geom = mesh.geometry as THREE.BufferGeometry;
+  const geom = mesh.geometry;
   const posAttr = geom.attributes.position;
-  const vertices = new Float32Array(posAttr.count * 3);
-  const vTmp = new THREE.Vector3();
+  const vCount = posAttr.count;
+  const vertices = new Float32Array(vCount * 3);
 
-  for (let i = 0; i < posAttr.count; i++) {
-    vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
-    vertices[i * 3] = vTmp.x;
-    vertices[i * 3 + 1] = vTmp.y;
-    vertices[i * 3 + 2] = vTmp.z;
+  mesh.updateWorldMatrix(true, false);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < vCount; i++) {
+    v.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+    vertices[i * 3] = v.x;
+    vertices[i * 3 + 1] = v.y;
+    vertices[i * 3 + 2] = v.z;
   }
 
   let indices: Uint32Array;
   if (geom.index) {
     const src = geom.index.array;
     indices = new Uint32Array(src.length);
-    for (let i = 0; i < src.length; i++) indices[i] = src[i];
+    for (let i = 0; i < src.length; i++) {
+      indices[i] = src[i];
+    }
   } else {
-    indices = new Uint32Array(posAttr.count);
-    for (let i = 0; i < posAttr.count; i++) indices[i] = i;
+    indices = new Uint32Array(vCount);
+    for (let i = 0; i < vCount; i++) {
+      indices[i] = i;
+    }
   }
 
   return { vertices, indices };
 }
 
-function enforceTextureAnisotropy(mat: THREE.Material, maxAniso: number): void {
-  const anyMat = mat as unknown as Record<string, unknown>;
-  for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'bumpMap', 'aoMap']) {
-    const tex = anyMat[key];
-    if (tex instanceof THREE.Texture) {
-      tex.anisotropy = maxAniso;
-      tex.needsUpdate = true;
-    }
-  }
-}
-
 function getRoadChunkAncestorIndex(obj: THREE.Object3D): number | null {
-  let cur: THREE.Object3D | null = obj;
-  while (cur) {
-    const m = /^RoadChunk_(\d+)$/.exec(cur.name);
+  let curr: THREE.Object3D | null = obj;
+  while (curr) {
+    const m = /^RoadChunk_(\d+)$/.exec(curr.name);
     if (m) return parseInt(m[1], 10);
-    cur = cur.parent;
+    curr = curr.parent;
   }
   return null;
 }
 
 /**
- * Loads, uniformly scales (length = 4.42 m), grounds (lowest tire vertex flush at Y = 0),
- * centers X/Z, refines materials, and binds the 4 actual wheel hubs + non-spinning calipers
- * from `public/models/rx7_fd.glb` (1997 VeilSide Fortune Mazda RX-7 FD).
+ * Extracts a fitted, ground-cleared 3D point cloud directly from normalized R34 body meshes
+ * (excluding wheels) for Rapier's `ColliderDesc.convexHull(...)`.
  */
-function buildVeilSideRX7Rig(
-  scene: THREE.Scene,
-  rx7Scene: THREE.Group,
-  aniso: number
-): HeroCarRig {
-  const chassisRoot = new THREE.Group();
-  chassisRoot.name = 'VeilSide_RX7_ChassisRoot';
+function extractFittedBodyHullPoints(
+  carVisualRoot: THREE.Group,
+  r34Model: THREE.Object3D,
+  excludedMeshes: Set<THREE.Object3D>
+): Float32Array {
+  const sampled: number[] = [];
+  const tmp = new THREE.Vector3();
+  carVisualRoot.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(carVisualRoot.matrixWorld).invert();
 
-  // 1. Measure raw model bounds accurately before normalizing (nose verified +Z forward from caliper & taillight coords)
-  rx7Scene.updateMatrixWorld(true);
-  const rawBox = new THREE.Box3().setFromObject(rx7Scene);
-  const rawSize = rawBox.getSize(new THREE.Vector3());
-  const rawCenter = rawBox.getCenter(new THREE.Vector3());
+  r34Model.traverse((node) => {
+    if (!(node instanceof THREE.Mesh) || excludedMeshes.has(node)) return;
+    const pos = node.geometry.getAttribute('position');
+    if (!pos || pos.count === 0) return;
 
-  // UNIFORM SCALING ONLY so overall length is exactly 4.42 m (preserves VeilSide Fortune widebody proportions)
-  const targetLength = 4.42;
-  const uniformScale = rawSize.z > 0.0001 ? targetLength / rawSize.z : 1.0;
-
-  // Center X/Z at 0 and sit lowest tire vertex flush at Y = 0
-  const normalizedGroup = new THREE.Group();
-  normalizedGroup.name = 'VeilSide_RX7_NormalizedBody';
-  rx7Scene.position.set(-rawCenter.x, -rawBox.min.y, -rawCenter.z);
-  normalizedGroup.add(rx7Scene);
-  normalizedGroup.scale.setScalar(uniformScale);
-  normalizedGroup.updateMatrixWorld(true);
-
-  // 2. Refine loaded VeilSide RX-7 FD materials (midnight clearcoat, dark tinted glass, clean running/brake glows)
-  const brakelightMaterials: THREE.MeshStandardMaterial[] = [];
-
-  rx7Scene.traverse((node) => {
-    if (!(node instanceof THREE.Mesh)) return;
-    node.castShadow = true;
-    node.receiveShadow = true;
-
-    const mats = Array.isArray(node.material) ? node.material : [node.material];
-    const updatedMats = mats.map((origMat) => {
-      if (!(origMat instanceof THREE.MeshStandardMaterial)) return origMat;
-      const mName = origMat.name || '';
-      const cloned = origMat.clone();
-
-      if (mName.includes('Paint_Material')) {
-        // Sleek midnight sapphire-gunmetal clearcoat (zero blinding glare)
-        const paint = new THREE.MeshPhysicalMaterial({
-          name: mName,
-          color: new THREE.Color(0x0b1933),
-          metalness: 0.78,
-          roughness: 0.22,
-          clearcoat: 0.85,
-          clearcoatRoughness: 0.08,
-          envMapIntensity: 0.85,
-        });
-        return paint;
-      }
-
-      if (mName.includes('WindowA_Material') || mName === 'glass_surr') {
-        return new THREE.MeshPhysicalMaterial({
-          name: mName,
-          color: new THREE.Color(0x050910),
-          metalness: 0.12,
-          roughness: 0.08,
-          clearcoat: 0.75,
-          clearcoatRoughness: 0.05,
-          transparent: true,
-          opacity: 0.68,
-          envMapIntensity: 0.72,
-        });
-      }
-
-      if (mName === 'red_glass') {
-        // Iconic RX-7 taillight lens: dim ruby running glow -> bright crimson when braking / handbraking
-        cloned.color = new THREE.Color(0x700a0a);
-        cloned.emissive = new THREE.Color(0xff140c);
-        cloned.emissiveIntensity = 1.25;
-        cloned.roughness = 0.14;
-        cloned.metalness = 0.05;
-        cloned.transparent = true;
-        cloned.opacity = 0.90;
-        cloned.envMapIntensity = 0.55;
-        brakelightMaterials.push(cloned);
-        return cloned;
-      }
-
-      if (mName === 'orange_glass') {
-        cloned.color = new THREE.Color(0x9a3d00);
-        cloned.emissive = new THREE.Color(0xff6a00);
-        cloned.emissiveIntensity = 0.60;
-        cloned.roughness = 0.18;
-        cloned.transparent = true;
-        cloned.opacity = 0.62;
-        cloned.envMapIntensity = 0.45;
-        return cloned;
-      }
-
-      if (mName === 'light_glass' || mName === 'dark_glass') {
-        cloned.color = new THREE.Color(mName === 'dark_glass' ? 0x0a0d12 : 0x101722);
-        cloned.roughness = 0.12;
-        cloned.metalness = 0.1;
-        cloned.transparent = true;
-        cloned.opacity = mName === 'dark_glass' ? 0.78 : 0.36;
-        cloned.envMapIntensity = 0.65;
-        return cloned;
-      }
-
-      if (mName.includes('LightA_Material')) {
-        cloned.emissive = new THREE.Color(0xfff4e6);
-        cloned.emissiveIntensity = 0.42;
-        cloned.roughness = 0.24;
-        cloned.metalness = 0.62;
-        cloned.envMapIntensity = 0.60;
-        enforceTextureAnisotropy(cloned, aniso);
-        return cloned;
-      }
-
-      if (mName.includes('Wheel1A_3D')) {
-        cloned.roughness = 0.36;
-        cloned.metalness = 0.68;
-        cloned.envMapIntensity = 0.62;
-        enforceTextureAnisotropy(cloned, aniso);
-        return cloned;
-      }
-
-      if (mName.includes('Carbon')) {
-        cloned.roughness = 0.38;
-        cloned.metalness = 0.24;
-        cloned.envMapIntensity = 0.52;
-        enforceTextureAnisotropy(cloned, aniso);
-        return cloned;
-      }
-
-      cloned.envMapIntensity = 0.50;
-      enforceTextureAnisotropy(cloned, aniso);
-      return cloned;
-    });
-
-    node.material = Array.isArray(node.material) ? updatedMats : updatedMats[0];
+    const stride = Math.max(1, Math.floor(pos.count / 90));
+    for (let i = 0; i < pos.count; i += stride) {
+      tmp.fromBufferAttribute(pos, i).applyMatrix4(node.matrixWorld).applyMatrix4(invRoot);
+      // Keep generous underbody clearance (>= 0.40 m before 0.12 m roundRadius -> 0.28 m ground clearance!)
+      if (tmp.y < 0.40) continue;
+      sampled.push(tmp.x * 0.96, tmp.y, tmp.z * 0.985);
+    }
   });
 
-  // 3. Bind the 4 actual wheel nodes into centered hub pivot groups (Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR)
-  //    plus matching non-spinning brake caliper carriers so wheels steer & spin with zero wobble
-  const wheelPivots: THREE.Object3D[] = [];
-  const caliperCarriers: (THREE.Object3D | null)[] = [];
-  const wheelRestOffsets: THREE.Vector3[] = [];
-  const wheelRadii: number[] = [];
-  const pivotNames = ['Wheel_FL', 'Wheel_FR', 'Wheel_RL', 'Wheel_RR'] as const;
-
-  let foundAllWheels = true;
-  const fallbackOffsets = [
-    new THREE.Vector3(0.77, 0.315, 1.2125),
-    new THREE.Vector3(-0.77, 0.315, 1.2125),
-    new THREE.Vector3(0.77, 0.315, -1.2125),
-    new THREE.Vector3(-0.77, 0.315, -1.2125),
-  ];
-
-  // Collect references before attaching so tree mutation never affects sibling lookup
-  const wheelNodes = RX7_WHEEL_NAMES.map((n) => rx7Scene.getObjectByName(n));
-  const caliperNodes = RX7_CALIPER_NAMES.map((n) => rx7Scene.getObjectByName(n));
-
-  for (let i = 0; i < 4; i++) {
-    const wNode = wheelNodes[i];
-    if (!wNode) {
-      foundAllWheels = false;
-      const emptyPivot = new THREE.Group();
-      emptyPivot.name = pivotNames[i];
-      scene.add(emptyPivot);
-      wheelPivots.push(emptyPivot);
-      caliperCarriers.push(null);
-      wheelRestOffsets.push(fallbackOffsets[i].clone());
-      wheelRadii.push(0.315);
-      continue;
+  if (sampled.length > 480 * 3) {
+    const step = Math.ceil(sampled.length / 3 / 420);
+    const reduced: number[] = [];
+    for (let i = 0; i < sampled.length; i += step * 3) {
+      reduced.push(sampled[i], sampled[i + 1], sampled[i + 2]);
     }
+    return new Float32Array(reduced);
+  }
+  return new Float32Array(sampled);
+}
 
-    const wBox = new THREE.Box3().setFromObject(wNode);
-    const wCenter = wBox.getCenter(new THREE.Vector3());
-    const wSize = wBox.getSize(new THREE.Vector3());
-    const radius = Math.max(0.28, Math.min(0.38, wSize.y * 0.5));
+function hasWheelWellAncestorOrName(mesh: THREE.Mesh): boolean {
+  let curr: THREE.Object3D | null = mesh;
+  while (curr) {
+    const n = (curr.name || '').toLowerCase();
+    if (
+      /^w[1-4]$/.test(n) ||
+      n.includes('wheel') ||
+      n.includes('tire') ||
+      n.includes('rim') ||
+      n.includes('caliper') ||
+      n.includes('calliper') ||
+      n.includes('brakedisc') ||
+      n.includes('bolt') ||
+      n.includes('nismo')
+    ) {
+      return true;
+    }
+    curr = curr.parent;
+  }
+  return false;
+}
 
-    // Centered hub pivot group positioned at exact geometric wheel center in normalized chassis space
-    const pivot = new THREE.Group();
-    pivot.name = pivotNames[i];
-    pivot.position.copy(wCenter);
-    scene.add(pivot);
-    pivot.updateMatrixWorld(true);
-    pivot.attach(wNode); // preserves exact uniform scale, camber & 180° R-side flip!
+function isBrakeCaliperMesh(mesh: THREE.Mesh): boolean {
+  let curr: THREE.Object3D | null = mesh;
+  while (curr) {
+    const n = (curr.name || '').toLowerCase();
+    if (n.includes('caliper') || n.includes('calliper') || n.includes('polysurface98') || n.includes('polysurface100')) {
+      return true;
+    }
+    curr = curr.parent;
+  }
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  return mats.some((m) => (m?.name || '').toLowerCase().includes('calliper'));
+}
 
-    wheelPivots.push(pivot);
-    wheelRestOffsets.push(wCenter.clone());
-    wheelRadii.push(radius);
+/**
+ * Builds the complete Nissan Skyline GT-R R34 rig inside an UNSCALED meter wrapper (`carVisualRoot`, scale strictly 1,1,1):
+ *  1. Normalizes orientation (longest horizontal axis along Z, front hood/headlights facing +Z verified from mesh bounds),
+ *     scales uniformly to 4.60 m length, centers X/Z at 0, and sits lowest tire flush at Y = 0.
+ *  2. Collects wheel/rim/disc/caliper meshes strictly inside the 4 real wheel wells (localY < 0.55, |localX| > 0.55, |localZ| > 0.80),
+ *     creates `steerPivot` -> `spinPivot` as direct children of unscaled `carVisualRoot`, and reparents via `.attach()` (NEVER `.add()`!).
+ *  3. Keeps ALL pivots, gauges, steering wheel, and camera anchors strictly in unscaled `carVisualRoot` meter space.
+ */
+function createMobileContactShadowMesh(): THREE.Mesh {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(64, 128, 12, 64, 128, 62);
+  grad.addColorStop(0, 'rgba(6, 5, 10, 0.82)');
+  grad.addColorStop(0.55, 'rgba(6, 5, 10, 0.45)');
+  grad.addColorStop(1, 'rgba(6, 5, 10, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 256);
 
-    // Optional non-spinning brake caliper carrier riding with hub height + front steering
-    const calNode = caliperNodes[i];
-    if (calNode) {
-      const carrier = new THREE.Group();
-      carrier.name = `CaliperCarrier_${i}`;
-      carrier.position.copy(wCenter);
-      scene.add(carrier);
-      carrier.updateMatrixWorld(true);
-      carrier.attach(calNode);
-      caliperCarriers.push(carrier);
-    } else {
-      caliperCarriers.push(null);
+  const tex = new THREE.CanvasTexture(c);
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2.35, 5.05), mat);
+  mesh.rotation.x = -Math.PI * 0.5;
+  mesh.position.set(0, 0.025, 0);
+  mesh.name = 'R34_MobileContactShadow';
+  return mesh;
+}
+
+function buildSkylineR34Rig(
+  scene: THREE.Scene,
+  r34Model: THREE.Group,
+  isMobile: boolean,
+  aniso: number
+): HeroCarRig {
+  // Strictly UNSCALED meter wrapper (scale = 1, 1, 1 — 1 unit = 1 real meter!)
+  const carVisualRoot = new THREE.Group();
+  carVisualRoot.name = 'Skyline_R34_CarVisualRoot';
+  carVisualRoot.scale.set(1, 1, 1);
+
+  carVisualRoot.add(r34Model);
+  carVisualRoot.updateMatrixWorld(true);
+
+  // 1a. Verify 90-deg orientation & front (+Z) vs rear (-Z) from real hood/wing/taillight bounds (never guess!)
+  const rawBox = new THREE.Box3().setFromObject(r34Model);
+  const rawSize = rawBox.getSize(new THREE.Vector3());
+
+  if (rawSize.x > rawSize.z) {
+    r34Model.rotation.y += Math.PI * 0.5;
+    carVisualRoot.updateMatrixWorld(true);
+  }
+
+  // Verify front hood (`Hood2a`) has greater +Z than rear wing / `red_glass` taillights
+  let hoodObj: THREE.Object3D | null = null;
+  let rearObj: THREE.Object3D | null = null;
+  r34Model.traverse((obj) => {
+    const n = (obj.name || '').toLowerCase();
+    if (!hoodObj && n.includes('hood2a_paint')) hoodObj = obj;
+    if (!rearObj && (n.includes('wing2a_paint') || n.includes('red_glass'))) rearObj = obj;
+  });
+  if (hoodObj && rearObj) {
+    const hoodCenter = new THREE.Box3().setFromObject(hoodObj).getCenter(new THREE.Vector3());
+    const rearCenter = new THREE.Box3().setFromObject(rearObj).getCenter(new THREE.Vector3());
+    if (hoodCenter.z < rearCenter.z) {
+      r34Model.rotation.y += Math.PI;
+      carVisualRoot.updateMatrixWorld(true);
     }
   }
 
-  chassisRoot.add(normalizedGroup);
+  // 1b. Uniform real-world scale to exact 4.60 m length (applied ONLY to r34Model, NEVER carVisualRoot!)
+  const orientedBox = new THREE.Box3().setFromObject(r34Model);
+  const orientedSize = orientedBox.getSize(new THREE.Vector3());
+  const longestHorizontalSize = Math.max(orientedSize.x, orientedSize.z);
+  const uniformScale = longestHorizontalSize > 1e-5 ? 4.60 / longestHorizontalSize : 1.0;
 
-  // 4. Twin crisp subtle headlight projector orbs + SpotLights + soft mist cones at low VeilSide nose
-  const projectorGeo = new THREE.SphereGeometry(0.052, 10, 10);
-  const projectorMat = new THREE.MeshBasicMaterial({ color: 0xe8f4ff });
+  r34Model.scale.multiplyScalar(uniformScale);
+  carVisualRoot.updateMatrixWorld(true);
 
-  const createHeadlight = (xOffset: number): { spot: THREE.SpotLight; cone: THREE.Mesh } => {
-    const bulbMesh = new THREE.Mesh(projectorGeo, projectorMat);
-    bulbMesh.position.set(xOffset, 0.53, 1.83);
-    chassisRoot.add(bulbMesh);
+  // 1c. Center X/Z at 0 and sit lowest tire vertex flush at Y = 0 in carVisualRoot meter space
+  const scaledBox = new THREE.Box3().setFromObject(r34Model);
+  const scaledCenter = scaledBox.getCenter(new THREE.Vector3());
+  r34Model.position.set(
+    r34Model.position.x - scaledCenter.x,
+    r34Model.position.y - scaledBox.min.y,
+    r34Model.position.z - scaledCenter.z
+  );
+  carVisualRoot.updateMatrixWorld(true);
 
-    const spot = new THREE.SpotLight(0xdcecff, 82, 120, Math.PI * 0.24, 0.55, 1.32);
-    spot.position.set(xOffset, 0.52, 2.04);
-    spot.castShadow = false;
-    const target = new THREE.Object3D();
-    target.position.set(xOffset * 0.55, -0.32, 36.0);
-    chassisRoot.add(target);
-    spot.target = target;
-    chassisRoot.add(spot);
+  // 2. Refine real R34 PBR materials for v0.5 Golden-Hour semi-realism + locate Interior_Geo & Coloured_Geo (side mirrors)
+  const brakelightMaterials: THREE.MeshStandardMaterial[] = [];
+  const upgradedPaintMap = new Map<THREE.Material, THREE.MeshPhysicalMaterial>();
+  let interiorMesh: THREE.Mesh | null = null;
+  let colouredMesh: THREE.Mesh | null = null;
 
-    const cone = createVolumetricMistCone();
-    cone.position.set(xOffset, 0.51, 2.06);
-    cone.rotation.x = 0.032;
-    chassisRoot.add(cone);
+  r34Model.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    const meshName = node.name || '';
+    const isInterior = meshName.includes('Interior_Geo');
+    const isGlass = meshName.includes('Window_Geo') || meshName.includes('WindowInside');
 
-    return { spot, cone };
-  };
+    node.castShadow = !isMobile && !isInterior && !isGlass;
+    node.receiveShadow = false;
 
-  const leftHL = createHeadlight(0.64);
-  const rightHL = createHeadlight(-0.64);
+    if (isInterior && !interiorMesh) {
+      interiorMesh = node;
+    }
+    if (meshName.includes('Kit2_Coloured_Geo') && !colouredMesh) {
+      colouredMesh = node;
+    }
 
-  // Soft rear red taillight asphalt bounce
-  const rearBounceLight = new THREE.PointLight(0xff1e10, 2.2, 8.5, 1.7);
-  rearBounceLight.position.set(0, 0.44, -2.35);
-  chassisRoot.add(rearBounceLight);
+    const srcMats = Array.isArray(node.material) ? node.material : [node.material];
+    const outMats = srcMats.map((mat) => {
+      if (!(mat instanceof THREE.MeshStandardMaterial)) return mat;
+      const mName = mat.name || '';
 
-  scene.add(chassisRoot);
+      if (mName.includes('PaintTNR_Material') || mName.includes('Paint')) {
+        let phys = upgradedPaintMap.get(mat);
+        if (!phys) {
+          phys = upgradeToClearcoatMaterial(mat, 0.90, 0.12, 0.85);
+          enforceTextureAnisotropy(phys, aniso);
+          upgradedPaintMap.set(mat, phys);
+        }
+        return phys;
+      }
+
+      if (mName === 'red_glass') {
+        mat.color = new THREE.Color(0x550408);
+        mat.emissive = new THREE.Color(0xe00a14);
+        mat.emissiveIntensity = 1.2;
+        mat.opacity = 0.90;
+        mat.roughness = 0.16;
+        mat.envMapIntensity = 0.60;
+        if (!brakelightMaterials.includes(mat)) {
+          brakelightMaterials.push(mat);
+        }
+      } else if (mName === 'orange_glass') {
+        mat.emissive = new THREE.Color(0x000000);
+        mat.emissiveIntensity = 0.0;
+        mat.roughness = 0.18;
+        mat.envMapIntensity = 0.55;
+      } else if (mName.includes('LightC_Material')) {
+        mat.emissive = new THREE.Color(0x000000);
+        mat.emissiveIntensity = 0.0;
+        mat.envMapIntensity = 0.85;
+      } else if (mName.includes('Window_Material')) {
+        mat.transparent = true;
+        mat.opacity = 0.20;
+        mat.roughness = 0.06;
+        mat.metalness = 0.05;
+        mat.envMapIntensity = 0.72;
+        mat.depthWrite = false;
+      } else if (mName.includes('InteriorA_Material')) {
+        mat.side = THREE.DoubleSide;
+        mat.roughness = Math.max(0.76, mat.roughness);
+        mat.envMapIntensity = 0.34;
+      } else if (mName.includes('Nismo_alloy') || mName.includes('BrakeDisc')) {
+        mat.envMapIntensity = 0.82;
+        mat.roughness = Math.max(0.20, mat.roughness);
+      } else {
+        mat.envMapIntensity = 0.62;
+      }
+
+      enforceTextureAnisotropy(mat, aniso);
+      return mat;
+    });
+
+    node.material = Array.isArray(node.material) ? outMats : outMats[0];
+  });
+
+  // 3. Collect wheel/rim/disc/caliper meshes STRICTLY inside the 4 real wheel wells:
+  //    localY < 0.55, |localX| > 0.55, |localZ| > 0.80 (in unscaled carVisualRoot meter space!)
+  carVisualRoot.updateMatrixWorld(true);
+  const cornerSpinMeshes: [THREE.Mesh[], THREE.Mesh[], THREE.Mesh[], THREE.Mesh[]] = [[], [], [], []];
+  const cornerCaliperMeshes: [THREE.Mesh[], THREE.Mesh[], THREE.Mesh[], THREE.Mesh[]] = [[], [], [], []];
+  const allWheelMeshes = new Set<THREE.Object3D>();
+  const meshBox = new THREE.Box3();
+  const meshCenter = new THREE.Vector3();
+
+  r34Model.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    if (!hasWheelWellAncestorOrName(node)) return;
+
+    meshBox.setFromObject(node);
+    if (meshBox.isEmpty()) return;
+    meshBox.getCenter(meshCenter);
+    carVisualRoot.worldToLocal(meshCenter);
+
+    // Strict wheel-well spatial filter — interior, steering wheel, or roof parts can NEVER match!
+    if (meshCenter.y >= 0.55 || Math.abs(meshCenter.x) <= 0.55 || Math.abs(meshCenter.z) <= 0.80) {
+      return;
+    }
+
+    // Quadrant mapping for +Z forward, +X left, -X right:
+    //   0 = FL (x > 0, z > 0), 1 = FR (x < 0, z > 0), 2 = RL (x > 0, z < 0), 3 = RR (x < 0, z < 0)
+    const qIdx =
+      meshCenter.z > 0
+        ? meshCenter.x > 0
+          ? 0
+          : 1
+        : meshCenter.x > 0
+          ? 2
+          : 3;
+
+    allWheelMeshes.add(node);
+    if (isBrakeCaliperMesh(node)) {
+      cornerCaliperMeshes[qIdx].push(node);
+    } else {
+      cornerSpinMeshes[qIdx].push(node);
+    }
+  });
+
+  // Extract fitted convex-hull vertex cloud strictly from non-wheel body meshes
+  const bodyHullPoints = extractFittedBodyHullPoints(carVisualRoot, r34Model, allWheelMeshes);
+
+  // 4. Create `steerPivot` (direct child of unscaled `carVisualRoot`) -> `spinPivot` (0,0,0),
+  //    then move every wheel/rim mesh via `.attach(mesh)` (NEVER `.add(mesh)`!)
+  const wheelCorners: WheelCornerRig[] = [];
+  const fallbackOffsets = [
+    new THREE.Vector3(0.763, 0.324, 1.335),
+    new THREE.Vector3(-0.763, 0.324, 1.335),
+    new THREE.Vector3(0.772, 0.324, -1.335),
+    new THREE.Vector3(-0.772, 0.324, -1.335),
+  ];
+
+  let foundAllWheels = true;
+
+  for (let i = 0; i < 4; i++) {
+    const spinMeshes = cornerSpinMeshes[i];
+    const caliperMeshes = cornerCaliperMeshes[i];
+
+    const steerPivot = new THREE.Group();
+    steerPivot.name = `${WHEEL_CORNER_LABELS[i]}_SteerPivot`;
+    const spinPivot = new THREE.Group();
+    spinPivot.name = `${WHEEL_CORNER_LABELS[i]}_SpinPivot`;
+    steerPivot.add(spinPivot);
+    carVisualRoot.add(steerPivot);
+
+    if (spinMeshes.length === 0) {
+      foundAllWheels = false;
+      steerPivot.position.copy(fallbackOffsets[i]);
+      wheelCorners.push({
+        steerPivot,
+        spinPivot,
+        restOffset: fallbackOffsets[i].clone(),
+        radius: 0.324,
+      });
+      continue;
+    }
+
+    // Combined carVisualRoot-local Box3 center (`hubPos`) & outer radius strictly from spinning wheel + rim meshes
+    const cornerBox = new THREE.Box3();
+    for (const m of spinMeshes) {
+      cornerBox.expandByObject(m);
+    }
+    const hubPos = cornerBox.getCenter(new THREE.Vector3());
+    carVisualRoot.worldToLocal(hubPos);
+    const cornerSize = cornerBox.getSize(new THREE.Vector3());
+    const radius = Math.max(0.28, Math.min(0.38, cornerSize.y * 0.5));
+
+    steerPivot.position.copy(hubPos);
+    carVisualRoot.updateMatrixWorld(true);
+
+    // Reparent every wheel + rim + disc mesh via `.attach()` so exact world pose & scale are preserved!
+    for (const m of spinMeshes) {
+      spinPivot.attach(m);
+    }
+    for (const c of caliperMeshes) {
+      steerPivot.attach(c);
+    }
+
+    wheelCorners.push({
+      steerPivot,
+      spinPivot,
+      restOffset: hubPos.clone(),
+      radius,
+    });
+  }
+
+  // 5. Real 1-Piece MOMO Steering Wheel + Gloved Hands, Live 4-Dial Cluster & Glossy Sunset Mirrors
+  const interior = new R34InteriorController(
+    carVisualRoot,
+    interiorMesh,
+    colouredMesh,
+    aniso
+  );
+
+  // Mobile 60 FPS: clean grounded contact shadow plane directly under the R34 (real-time shadow map disabled)
+  if (isMobile) {
+    carVisualRoot.add(createMobileContactShadowMesh());
+  }
+
+  scene.add(carVisualRoot);
 
   return {
-    chassisRoot,
-    wheels: wheelPivots as [THREE.Object3D, THREE.Object3D, THREE.Object3D, THREE.Object3D],
-    caliperCarriers,
-    wheelRestOffsets: wheelRestOffsets as [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3],
-    wheelRadii: wheelRadii as [number, number, number, number],
+    chassisRoot: carVisualRoot,
+    r34Model,
+    wheelCorners: wheelCorners as [WheelCornerRig, WheelCornerRig, WheelCornerRig, WheelCornerRig],
+    bodyHullPoints,
     brakelightMaterials,
-    rearBounceLight,
-    headlightSpots: [leftHL.spot, rightHL.spot],
-    mistCones: [leftHL.cone, rightHL.cone],
+    interior,
     hasSeparateWheels: foundAllWheels,
   };
 }
@@ -424,6 +543,7 @@ function buildVeilSideRX7Rig(
 export async function loadE75World(
   scene: THREE.Scene,
   maxAnisotropy: number,
+  isMobile = false,
   onProgress?: (label: string, pct: number) => void
 ): Promise<LoadedWorld> {
   const baseUrl = import.meta.env.BASE_URL;
@@ -434,12 +554,11 @@ export async function loadE75World(
   const gltfLoader = new GLTFLoader();
   gltfLoader.setDRACOLoader(dracoLoader);
 
-  // Track real combined download completion across all 4 GLBs + placements JSON
   const progressWeights = {
     visual: 0,
     collider: 0,
     props: 0,
-    rx7: 0,
+    r34: 0,
     json: 0,
   };
   const reportAssetProgress = (label: string): void => {
@@ -448,7 +567,7 @@ export async function loadE75World(
       (progressWeights.visual * 0.16 +
         progressWeights.collider * 0.22 +
         progressWeights.props * 0.08 +
-        progressWeights.rx7 * 0.40 +
+        progressWeights.r34 * 0.40 +
         progressWeights.json * 0.04) *
         82;
     onProgress?.(label, Math.min(90, pct));
@@ -472,13 +591,13 @@ export async function loadE75World(
         return res;
       });
 
-  reportAssetProgress('Streaming E-75 Expressway & VeilSide RX-7 FD3S...');
+  reportAssetProgress('Streaming E-75 Expressway & Skyline GT-R R34...');
 
-  const [visualGltf, colliderGltf, propsGltf, rx7Gltf, placements] = await Promise.all([
+  const [visualGltf, colliderGltf, propsGltf, r34Gltf, placements] = await Promise.all([
     trackLoad('visual', `${baseUrl}models/e75_visual.glb`, 'Loading E-75 highway chunks...'),
     trackLoad('collider', `${baseUrl}models/e75_collider.glb`, 'Loading physics road surface...'),
     trackLoad('props', `${baseUrl}models/e75_props.glb`, 'Loading Himalayan pines & hardware...'),
-    trackLoad('rx7', `${baseUrl}models/rx7_fd.glb`, 'Loading 1997 VeilSide Fortune RX-7 FD...'),
+    trackLoad('r34', `${baseUrl}models/r34_gtr.glb`, 'Loading Nissan Skyline GT-R R34...'),
     fetch(`${baseUrl}models/e75_placements.json`).then((r) => {
       if (!r.ok) throw new Error(`Failed to load e75_placements.json: ${r.status}`);
       progressWeights.json = 1;
@@ -487,9 +606,9 @@ export async function loadE75World(
     }),
   ]);
 
-  onProgress?.('Building midnight shaders & 250 m streaming chunks...', 91);
+  onProgress?.('Building golden-hour materials & Himalayan skyline...', 91);
 
-  const { material: wetAsphaltMat, uniforms: wetAsphaltUniforms } = createWetAsphaltMaterial();
+  const { material: asphaltMat, uniforms: wetAsphaltUniforms } = createWetAsphaltMaterial();
   const { corridorMaterial, boulderMaterial, uniforms: mountainUniforms } = createMountainMaterial(aniso);
   const stoneWallMat = createStoneRetainingWallMaterial();
   const hwMats = createHighwayHardwareMaterials(aniso);
@@ -522,15 +641,22 @@ export async function loadE75World(
   });
 
   visualGltf.scene.traverse((child) => {
+    // Static map scene-graph hygiene: disable per-frame matrix recomputation & keep frustum culling enabled
+    child.updateMatrix();
+    child.matrixAutoUpdate = false;
     if (!(child instanceof THREE.Mesh)) return;
-    child.receiveShadow = true;
+    child.frustumCulled = true;
+    child.castShadow = false;
+    child.receiveShadow = false;
 
     const srcMat = Array.isArray(child.material) ? child.material[0] : child.material;
     const matName = srcMat?.name || '';
     const isRoadChunkChild = getRoadChunkAncestorIndex(child) !== null;
 
     if (child.name === 'E75_Asphalt' || matName.includes('E75_Asphalt')) {
-      child.material = wetAsphaltMat;
+      child.material = asphaltMat;
+      // Receive real-time sun shadow on desktop; mobile uses zero-cost grounded contact shadow plane
+      child.receiveShadow = !isMobile;
     } else if (child.name === 'E75_ValleyTerrain' || child.name === 'E75_VistaMountains') {
       child.material = boulderMaterial;
     } else if (
@@ -551,20 +677,19 @@ export async function loadE75World(
     } else if (child.name === 'NHA_Sign_Face' || matName.includes('NHA_Sign_Face')) {
       child.material = new THREE.MeshStandardMaterial({
         map: nhaSignTex,
-        emissiveMap: nhaSignTex,
-        emissive: new THREE.Color(0xffffff),
-        emissiveIntensity: 0.36,
-        roughness: 0.42,
+        roughness: 0.58,
         metalness: 0.04,
-        envMapIntensity: 0.45,
+        envMapIntensity: 0.40,
       });
     } else {
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       for (const m of mats) {
         if (m instanceof THREE.MeshStandardMaterial) {
-          m.envMapIntensity = 0.52;
+          m.envMapIntensity = 0.45;
           if (m.name.includes('Lamp_Emissive')) {
-            m.emissiveIntensity = 1.9;
+            // Subtle warm dusk lamp glass — no harsh neon streetlight glare
+            m.emissive = new THREE.Color(0xffc994);
+            m.emissiveIntensity = 0.35;
           }
         }
         enforceTextureAnisotropy(m, aniso);
@@ -573,15 +698,19 @@ export async function loadE75World(
   });
   scene.add(visualGltf.scene);
 
-  // Build walled concrete starting bay sealing the rear edge behind uphillSpawn (registered in chunkIndex 0!)
   const startingBay = buildStartingBay(placements.uphillSpawn, splinePoints, aniso);
+  startingBay.group.traverse((o) => {
+    if (o instanceof THREE.Mesh) {
+      o.castShadow = false;
+      o.frustumCulled = true;
+    }
+  });
   scene.add(startingBay.group);
   chunkStreamer.registerChunkObject(0, startingBay.group);
 
-  const valleyVista = new ValleyVista(placements.villageLights || []);
+  const valleyVista = new ValleyVista(isMobile);
   scene.add(valleyVista.group);
 
-  // Extract drivable asphalt collider ONLY (walls are generated cleanly from splinePoints into Group 2!)
   let roadCollider: TrimeshBuffer = { vertices: new Float32Array(0), indices: new Uint32Array(0) };
   colliderGltf.scene.updateMatrixWorld(true);
   colliderGltf.scene.traverse((child) => {
@@ -593,7 +722,6 @@ export async function loadE75World(
     }
   });
 
-  // Per-chunk instanced props
   propsGltf.scene.updateMatrixWorld(true);
   const propChunkGroups: THREE.Group[] = [];
   for (let c = 0; c < chunkCount; c++) {
@@ -601,34 +729,34 @@ export async function loadE75World(
     g.name = `PropChunk_${c}`;
     scene.add(g);
     propChunkGroups.push(g);
-    chunkStreamer.registerChunkObject(c, g);
   }
 
+  // Subtle golden-hour reflective road studs & delineators (no neon bloom blowouts!)
   const sharedAmberMat = new THREE.MeshStandardMaterial({
     name: 'Shared_Reflector_Amber',
-    color: new THREE.Color(0xffaa18),
-    emissive: new THREE.Color(0xff9a0a),
-    emissiveIntensity: 2.2,
-    roughness: 0.28,
-    metalness: 0.05,
+    color: new THREE.Color(0xd98e1e),
+    emissive: new THREE.Color(0xd98a18),
+    emissiveIntensity: 0.45,
+    roughness: 0.35,
+    metalness: 0.08,
     envMapIntensity: 0.5,
   });
   const sharedRedMat = new THREE.MeshStandardMaterial({
     name: 'Shared_CatsEye_Red',
-    color: new THREE.Color(0xff2010),
-    emissive: new THREE.Color(0xff1808),
-    emissiveIntensity: 2.4,
-    roughness: 0.28,
-    metalness: 0.05,
+    color: new THREE.Color(0xb81a14),
+    emissive: new THREE.Color(0xcc1812),
+    emissiveIntensity: 0.55,
+    roughness: 0.35,
+    metalness: 0.08,
     envMapIntensity: 0.5,
   });
   const sharedWhiteMat = new THREE.MeshStandardMaterial({
     name: 'Shared_CatsEye_White',
-    color: new THREE.Color(0xf2f7ff),
-    emissive: new THREE.Color(0xeef6ff),
-    emissiveIntensity: 1.8,
-    roughness: 0.28,
-    metalness: 0.05,
+    color: new THREE.Color(0xe6ecf5),
+    emissive: new THREE.Color(0xdde6f2),
+    emissiveIntensity: 0.35,
+    roughness: 0.35,
+    metalness: 0.08,
     envMapIntensity: 0.5,
   });
 
@@ -674,17 +802,19 @@ export async function loadE75World(
       } else {
         mat = srcMat.clone();
         if (mat instanceof THREE.MeshStandardMaterial) {
-          mat.envMapIntensity = 0.52;
+          mat.envMapIntensity = 0.45;
           if (mName.includes('Lamp_Emissive')) {
-            mat.emissive = new THREE.Color(0xffbe72);
-            mat.emissiveIntensity = 1.95;
+            // Subtle warm dusk bulb without blinding neon halo
+            mat.color = new THREE.Color(0xffe0be);
+            mat.emissive = new THREE.Color(0xffc994);
+            mat.emissiveIntensity = 0.40;
           } else if (mName.includes('Sign_Yellow')) {
-            mat.emissive = new THREE.Color(0xe8a80c);
-            mat.emissiveIntensity = 0.22;
-            mat.roughness = 0.55;
+            mat.emissive = new THREE.Color(0x000000);
+            mat.emissiveIntensity = 0.0;
+            mat.roughness = 0.58;
           } else if (mName.includes('Galvanized')) {
-            mat.roughness = 0.44;
-            mat.metalness = 0.70;
+            mat.roughness = 0.46;
+            mat.metalness = 0.68;
           }
         }
         enforceTextureAnisotropy(mat, aniso);
@@ -723,7 +853,7 @@ export async function loadE75World(
         inst.name = `Instanced_${propName}_C${c}`;
         inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
         inst.castShadow = false;
-        inst.receiveShadow = variationMode !== 'none';
+        inst.receiveShadow = false;
 
         for (let i = 0; i < chunkList.length; i++) {
           const item = chunkList[i];
@@ -740,13 +870,13 @@ export async function loadE75World(
             const frac = hSeed - Math.floor(hSeed);
             const lum = 0.84 + frac * 0.30;
             const shift = (frac - 0.5) * 0.06;
-            tint.setRGB(0.90 * lum + shift * 0.4, 0.96 * lum, 0.90 * lum - shift * 0.5);
+            tint.setRGB(0.92 * lum + shift * 0.4, 0.96 * lum, 0.88 * lum - shift * 0.5);
             inst.setColorAt(i, tint);
           } else if (variationMode === 'rock' && part.allowTint) {
             const rSeed = Math.sin((i + c * 61) * 39.17 + item.scale * 53.7) * 24634.6345;
             const frac = rSeed - Math.floor(rSeed);
-            const lum = 0.80 + frac * 0.36;
-            tint.setRGB(lum * 0.97, lum * 1.0, lum * 1.04);
+            const lum = 0.82 + frac * 0.34;
+            tint.setRGB(lum * 1.03, lum * 0.99, lum * 0.94);
             inst.setColorAt(i, tint);
           }
         }
@@ -754,6 +884,9 @@ export async function loadE75World(
         inst.instanceMatrix.needsUpdate = true;
         if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
         inst.computeBoundingSphere();
+        inst.frustumCulled = true;
+        inst.updateMatrix();
+        inst.matrixAutoUpdate = false;
         propChunkGroups[c].add(inst);
       }
     }
@@ -780,15 +913,18 @@ export async function loadE75World(
   buildChunkedInstancedProp('Cats_Eye_Red', placements.cats_eye_red, 'none');
   buildChunkedInstancedProp('Cats_Eye_White', placements.cats_eye_white, 'none');
 
-  const streetlampBulbs: StreetlampBulbEntry[] = placements.highway_lamp.map((l) => ({
-    position: l.bulb
-      ? new THREE.Vector3(l.bulb[0], l.bulb[1], l.bulb[2])
-      : new THREE.Vector3(l.position[0], l.position[1] + 9.2, l.position[2]),
-    chunkIndex: Math.max(0, Math.min(chunkCount - 1, l.chunkIndex ?? 0)),
-  }));
+  // Register every populated PropChunk_* AFTER instancing so ChunkStreamer computes exact world bounding spheres!
+  for (let c = 0; c < chunkCount; c++) {
+    const g = propChunkGroups[c];
+    if (g.children.length > 0) {
+      g.updateMatrix();
+      g.matrixAutoUpdate = false;
+      chunkStreamer.registerChunkObject(c, g);
+    }
+  }
 
-  onProgress?.('Mounting VeilSide Fortune RX-7 FD3S widebody rig...', 94);
-  const heroCar = buildVeilSideRX7Rig(scene, rx7Gltf.scene, aniso);
+  onProgress?.('Mounting Nissan Skyline GT-R R34 & Live 4-Dial Cluster...', 94);
+  const heroCar = buildSkylineR34Rig(scene, r34Gltf.scene, isMobile, aniso);
 
   dracoLoader.dispose();
 
@@ -801,7 +937,6 @@ export async function loadE75World(
     valleyVista,
     chunkStreamer,
     startingBay,
-    streetlampBulbs,
     heroCar,
   };
 }

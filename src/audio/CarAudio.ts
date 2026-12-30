@@ -1,33 +1,31 @@
 import { VehicleTelemetry } from '../types';
 
 /**
- * Authentic 13B-REW Sequential Twin-Turbo Rotary Web Audio Engine
- * Routed through a master DynamicsCompressorNode for warm, musical output with zero clipping:
- *  - Idle (900-1,300 RPM): subtle rhythmic rotary "brap-brap" pulse (gentle LFO AM fading above 1,800 RPM)
- *  - Rev & Load (2,000-8,500 RPM): silky high-revving 13B rotary scream (1x, 1.5x, 2x, 3x harmonics
- *    -> soft tanh saturation -> resonant exhaust bandpass sweeping 360 Hz -> 1,180 Hz)
- *  - Iconic RX-7 Redline Shift Warning Beep: crisp cockpit piezo chime above 7,800 RPM
- *  - Sequential Twin-Turbo spool whistle (> 4,200 RPM) + BOV flutter ("sututu") + 2-3 muted overrun pops
- *    on sharp throttle lift above 5,500 RPM
- *  - Smooth band-pass filtered tire squeal scaled strictly by lateral wheel slip (no harsh static hiss)
- *  - Automatically checks Vite-safe ${BASE_URL}audio/engine_loop.mp3 & tire_screech.mp3 first if provided
+ * Authentic Nissan Skyline GT-R RB26DETT 2.6L Inline-6 Twin-Turbo Web Audio Engine:
+ *  - Routed through a warm master DynamicsCompressorNode (zero clipping, zero RX-7 shift beep)
+ *  - Deep metallic inline-6 harmonic stack tuned to 6-cylinder firing intervals (0.5x sub-growl +
+ *    1x, 1.5x, 2x, 3x firing harmonics -> soft saturation -> load-reactive resonant exhaust filter
+ *    sweeping 240 Hz deep idle rumble up to a raw screaming 1,050 Hz inline-6 wail at 8,200 RPM)
+ *  - Audible high-pitched twin-turbo whistle spooling smoothly past 3,600 RPM under throttle
+ *  - Iconic blow-off valve flutter ("sututu") + 1-2 muted exhaust overrun crackles on gear shifts
+ *    and throttle lift-off above 5,000 RPM
+ *  - Smooth band-pass filtered tire squeal scaled strictly by lateral wheel slip
+ *  - Automatically checks optional drop-in ${BASE_URL}audio/engine_loop.mp3 & tire_screech.mp3 first
  */
 export class CarAudio {
   private ctx: AudioContext | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
 
-  // 13B-REW Harmonic Rotary Stack
+  // RB26DETT Inline-6 Harmonic Stack
+  private oscSub: OscillatorNode | null = null;
   private oscH1: OscillatorNode | null = null;
   private oscH15: OscillatorNode | null = null;
   private oscH2: OscillatorNode | null = null;
   private oscH3: OscillatorNode | null = null;
-  private exhaustBandpass: BiquadFilterNode | null = null;
-  private exhaustWarmthLP: BiquadFilterNode | null = null;
-  private brapLfo: OscillatorNode | null = null;
-  private brapLfoDepth: GainNode | null = null;
-  private brapGain: GainNode | null = null;
-  private rotaryGain: GainNode | null = null;
+  private exhaustResonator: BiquadFilterNode | null = null;
+  private exhaustLowPass: BiquadFilterNode | null = null;
+  private engineGain: GainNode | null = null;
 
   // Optional custom MP3 loop overrides
   private customEngineSource: AudioBufferSourceNode | null = null;
@@ -35,15 +33,11 @@ export class CarAudio {
   private customEngineGain: GainNode | null = null;
   private usingCustomEngine = false;
 
-  // Sequential Twin-Turbo Whistle
+  // Twin-Turbo Spool Whistle (> 3,600 RPM)
   private oscTurbo: OscillatorNode | null = null;
   private turboGain: GainNode | null = null;
 
-  // Iconic RX-7 FD3S Cockpit Redline Shift Piezo Beep (> 7,800 RPM)
-  private beepOsc: OscillatorNode | null = null;
-  private beepGain: GainNode | null = null;
-
-  // Tire Scrub / Squeal (smooth band-pass scaled strictly by lateral wheel slip)
+  // Smooth Tire Scrub / Squeal
   private noiseBuffer: AudioBuffer | null = null;
   private screechFilter: BiquadFilterNode | null = null;
   private screechGain: GainNode | null = null;
@@ -54,8 +48,11 @@ export class CarAudio {
   private isMuted = false;
   private initialized = false;
   private prevThrottle = 0;
-  private liftoffCooldown = 0;
-  private readonly masterVolume = 0.62;
+  private prevGear = 1;
+  private bovCooldown = 0;
+  private activeOneShotVoices = 0;
+  private readonly maxOneShotVoices = 2;
+  private readonly masterVolume = 0.64;
 
   public init(): void {
     if (this.initialized) {
@@ -73,7 +70,7 @@ export class CarAudio {
     const ctx = new AudioCtx();
     this.ctx = ctx;
 
-    // Master DynamicsCompressorNode prevents harsh clipping and glues engine + turbo + tire layers warmly
+    // Warm master DynamicsCompressorNode (prevents harsh clipping & glues inline-6 + turbo + tires)
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.value = -16;
     compressor.knee.value = 18;
@@ -87,7 +84,7 @@ export class CarAudio {
     this.masterGain.gain.value = this.isMuted ? 0.0 : this.masterVolume;
     this.masterGain.connect(this.compressor);
 
-    // 2-second soft pink noise buffer for BOV flutter, exhaust overrun pops & smooth tire squeal
+    // 2-second soft pink noise buffer for BOV flutter, overrun crackles & smooth tire squeal
     const sampleRate = ctx.sampleRate;
     const length = sampleRate * 2;
     const buffer = ctx.createBuffer(1, length, sampleRate);
@@ -102,83 +99,74 @@ export class CarAudio {
     }
     this.noiseBuffer = buffer;
 
-    // 1. 13B-REW Rotary Engine Harmonic Stack (1x, 1.5x, 2x, 3x)
+    // 1. RB26DETT 2.6L Inline-6 Metallic Harmonic Stack
     const shaper = ctx.createWaveShaper();
     const curve = new Float32Array(256);
     for (let i = 0; i < 256; i++) {
       const x = i / 128 - 1;
-      curve[i] = Math.tanh(x * 1.45);
+      curve[i] = Math.tanh(x * 1.65);
     }
     shaper.curve = curve;
 
-    // Resonant exhaust bandpass sweeping 360 Hz -> 1,180 Hz with RPM & throttle load
-    this.exhaustBandpass = ctx.createBiquadFilter();
-    this.exhaustBandpass.type = 'bandpass';
-    this.exhaustBandpass.frequency.value = 360;
-    this.exhaustBandpass.Q.value = 1.15;
+    // Load-reactive resonant exhaust bandpass sweeping 240 Hz deep idle rumble -> 1,050 Hz inline-6 wail
+    this.exhaustResonator = ctx.createBiquadFilter();
+    this.exhaustResonator.type = 'peaking';
+    this.exhaustResonator.frequency.value = 240;
+    this.exhaustResonator.Q.value = 1.65;
+    this.exhaustResonator.gain.value = 7.5;
 
-    // Gentle low-pass keeps the scream silky & eliminates digital fizz
-    this.exhaustWarmthLP = ctx.createBiquadFilter();
-    this.exhaustWarmthLP.type = 'lowpass';
-    this.exhaustWarmthLP.frequency.value = 1550;
-    this.exhaustWarmthLP.Q.value = 0.65;
+    this.exhaustLowPass = ctx.createBiquadFilter();
+    this.exhaustLowPass.type = 'lowpass';
+    this.exhaustLowPass.frequency.value = 820;
+    this.exhaustLowPass.Q.value = 0.85;
 
-    // Idle rhythmic rotary "brap-brap" LFO modulation node (active 900-1,800 RPM)
-    this.brapGain = ctx.createGain();
-    this.brapGain.gain.value = 1.0;
+    this.engineGain = ctx.createGain();
+    this.engineGain.gain.value = 0.18;
 
-    this.brapLfo = ctx.createOscillator();
-    this.brapLfo.type = 'sine';
-    this.brapLfo.frequency.value = 5.8;
-
-    this.brapLfoDepth = ctx.createGain();
-    this.brapLfoDepth.gain.value = 0.28;
-    this.brapLfo.connect(this.brapLfoDepth);
-    this.brapLfoDepth.connect(this.brapGain.gain);
-    this.brapLfo.start();
-
-    this.rotaryGain = ctx.createGain();
-    this.rotaryGain.gain.value = 0.16;
-
+    // 6-cylinder firing intervals: 0.5x crank rumble, 1x firing fundamental, 1.5x metallic I6 ring, 2x & 3x top wail
+    this.oscSub = ctx.createOscillator();
+    this.oscSub.type = 'triangle';
     this.oscH1 = ctx.createOscillator();
-    this.oscH1.type = 'triangle';
+    this.oscH1.type = 'sawtooth';
     this.oscH15 = ctx.createOscillator();
-    this.oscH15.type = 'sine';
+    this.oscH15.type = 'triangle';
     this.oscH2 = ctx.createOscillator();
     this.oscH2.type = 'sawtooth';
     this.oscH3 = ctx.createOscillator();
-    this.oscH3.type = 'triangle';
+    this.oscH3.type = 'sine';
 
-    const g1 = ctx.createGain(); g1.gain.value = 0.46;
-    const g15 = ctx.createGain(); g15.gain.value = 0.20;
-    const g2 = ctx.createGain(); g2.gain.value = 0.24;
+    const gSub = ctx.createGain(); gSub.gain.value = 0.34;
+    const g1 = ctx.createGain(); g1.gain.value = 0.42;
+    const g15 = ctx.createGain(); g15.gain.value = 0.24;
+    const g2 = ctx.createGain(); g2.gain.value = 0.20;
     const g3 = ctx.createGain(); g3.gain.value = 0.14;
 
+    this.oscSub.connect(gSub); gSub.connect(shaper);
     this.oscH1.connect(g1); g1.connect(shaper);
     this.oscH15.connect(g15); g15.connect(shaper);
     this.oscH2.connect(g2); g2.connect(shaper);
     this.oscH3.connect(g3); g3.connect(shaper);
 
-    shaper.connect(this.exhaustBandpass);
-    this.exhaustBandpass.connect(this.exhaustWarmthLP);
-    this.exhaustWarmthLP.connect(this.brapGain);
-    this.brapGain.connect(this.rotaryGain);
-    this.rotaryGain.connect(this.masterGain);
+    shaper.connect(this.exhaustResonator);
+    this.exhaustResonator.connect(this.exhaustLowPass);
+    this.exhaustLowPass.connect(this.engineGain);
+    this.engineGain.connect(this.masterGain);
 
+    this.oscSub.start();
     this.oscH1.start();
     this.oscH15.start();
     this.oscH2.start();
     this.oscH3.start();
 
-    // 2. Sequential Twin-Turbo Whistle (builds past 4,200 RPM under throttle)
+    // 2. Twin-Turbo Spool Whistle (> 3,600 RPM under throttle)
     this.oscTurbo = ctx.createOscillator();
     this.oscTurbo.type = 'sine';
-    this.oscTurbo.frequency.value = 2100;
+    this.oscTurbo.frequency.value = 2200;
 
     const turboFilter = ctx.createBiquadFilter();
     turboFilter.type = 'bandpass';
-    turboFilter.frequency.value = 3200;
-    turboFilter.Q.value = 2.4;
+    turboFilter.frequency.value = 3400;
+    turboFilter.Q.value = 2.6;
 
     this.turboGain = ctx.createGain();
     this.turboGain.gain.value = 0.0;
@@ -188,19 +176,7 @@ export class CarAudio {
     this.turboGain.connect(this.masterGain);
     this.oscTurbo.start();
 
-    // 3. Iconic RX-7 FD3S Cockpit Redline Shift Piezo Chime (> 7,800 RPM)
-    this.beepOsc = ctx.createOscillator();
-    this.beepOsc.type = 'sine';
-    this.beepOsc.frequency.value = 2860;
-
-    this.beepGain = ctx.createGain();
-    this.beepGain.gain.value = 0.0;
-
-    this.beepOsc.connect(this.beepGain);
-    this.beepGain.connect(this.masterGain);
-    this.beepOsc.start();
-
-    // 4. Smooth Band-Pass Filtered Tire Squeal (scaled strictly by lateral slip)
+    // 3. Smooth Band-Pass Filtered Tire Squeal (driven strictly by real lateral wheel slip)
     const screechSrc = ctx.createBufferSource();
     screechSrc.buffer = this.noiseBuffer;
     screechSrc.loop = true;
@@ -219,8 +195,6 @@ export class CarAudio {
     screechSrc.start();
 
     this.initialized = true;
-
-    // Optional drop-in custom audio loop override
     void this.tryLoadCustomAudioLoops(ctx);
   }
 
@@ -254,7 +228,7 @@ export class CarAudio {
 
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = 1800;
+      filter.frequency.value = 1900;
       filter.Q.value = 0.7;
 
       const gain = ctx.createGain();
@@ -270,8 +244,8 @@ export class CarAudio {
       this.customEngineGain = gain;
       this.usingCustomEngine = true;
 
-      if (this.rotaryGain) {
-        this.rotaryGain.gain.setTargetAtTime(0.0, ctx.currentTime, 0.08);
+      if (this.engineGain) {
+        this.engineGain.gain.setTargetAtTime(0.0, ctx.currentTime, 0.08);
       }
     }
 
@@ -298,33 +272,45 @@ export class CarAudio {
   }
 
   /**
-   * Triggers sequential twin-turbo BOV flutter ("sututu") + 2-3 muted exhaust overrun pops on lift-off > 5,500 RPM.
+   * Iconic RB26DETT Twin-Turbo Blow-Off Valve Flutter ("sututu") + 1 muted exhaust overrun crackle.
+   * Strictly caps simultaneous one-shot voices to 2, enforces >= 0.45 s cooldown, and guarantees
+   * every AudioBufferSourceNode, BiquadFilterNode, and GainNode disconnects cleanly on `ended`.
    */
-  private triggerLiftOffEvents(boostAmount: number): void {
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.isMuted) return;
+  private triggerBovAndOverrun(boostAmount: number, isGearShift: boolean): void {
+    if (
+      !this.ctx ||
+      !this.masterGain ||
+      !this.noiseBuffer ||
+      this.isMuted ||
+      this.activeOneShotVoices >= this.maxOneShotVoices
+    ) {
+      return;
+    }
+
     const now = this.ctx.currentTime;
 
-    // 1. Crisp BOV Flutter ("sututu")
+    // 1. Crisp RB26 Twin-Turbo BOV Flutter ("sututu")
+    this.activeOneShotVoices++;
     const bovSrc = this.ctx.createBufferSource();
     bovSrc.buffer = this.noiseBuffer;
 
     const bovBp = this.ctx.createBiquadFilter();
     bovBp.type = 'bandpass';
-    bovBp.frequency.setValueAtTime(2200, now);
-    bovBp.frequency.exponentialRampToValueAtTime(1080, now + 0.36);
-    bovBp.Q.value = 3.5;
+    bovBp.frequency.setValueAtTime(2450, now);
+    bovBp.frequency.exponentialRampToValueAtTime(1120, now + 0.34);
+    bovBp.Q.value = 4.0;
 
     const bovEnv = this.ctx.createGain();
     bovEnv.gain.setValueAtTime(0.0001, now);
-    const peak = Math.min(0.18, 0.08 + boostAmount * 0.08);
+    const peak = Math.min(0.22, 0.09 + boostAmount * 0.085);
     const pulses: [number, number][] = [
-      [0.01, peak],
-      [0.075, peak * 0.22],
-      [0.12, peak * 0.72],
-      [0.185, peak * 0.16],
-      [0.23, peak * 0.44],
-      [0.30, peak * 0.12],
-      [0.38, 0.0001],
+      [0.008, peak],
+      [0.068, peak * 0.20],
+      [0.112, peak * 0.74],
+      [0.172, peak * 0.16],
+      [0.215, peak * 0.45],
+      [0.285, peak * 0.12],
+      [0.360, 0.0001],
     ];
     for (const [dtOff, amp] of pulses) {
       bovEnv.gain.linearRampToValueAtTime(amp, now + dtOff);
@@ -333,31 +319,51 @@ export class CarAudio {
     bovSrc.connect(bovBp);
     bovBp.connect(bovEnv);
     bovEnv.connect(this.masterGain);
+    bovSrc.onended = () => {
+      try {
+        bovSrc.disconnect();
+        bovBp.disconnect();
+        bovEnv.disconnect();
+      } catch {
+        // Already disconnected
+      }
+      this.activeOneShotVoices = Math.max(0, this.activeOneShotVoices - 1);
+    };
     bovSrc.start(now);
-    bovSrc.stop(now + 0.42);
+    bovSrc.stop(now + 0.38);
 
-    // 2. 2-3 Muted Rotary Exhaust Overrun Pops
-    const popCount = Math.random() > 0.4 ? 3 : 2;
-    for (let i = 0; i < popCount; i++) {
-      const t0 = now + 0.06 + i * (0.095 + Math.random() * 0.06);
+    // 2. Single Muted Exhaust Overrun Crackle (only if voice cap allows!)
+    if (!isGearShift && this.activeOneShotVoices < this.maxOneShotVoices) {
+      this.activeOneShotVoices++;
+      const t0 = now + 0.055;
       const popSrc = this.ctx.createBufferSource();
       popSrc.buffer = this.noiseBuffer;
 
-      const popLp = this.ctx.createBiquadFilter();
-      popLp.type = 'bandpass';
-      popLp.frequency.setValueAtTime(260 + Math.random() * 140, t0);
-      popLp.Q.value = 1.6;
+      const popBp = this.ctx.createBiquadFilter();
+      popBp.type = 'bandpass';
+      popBp.frequency.setValueAtTime(240 + Math.random() * 140, t0);
+      popBp.Q.value = 1.7;
 
       const popEnv = this.ctx.createGain();
       popEnv.gain.setValueAtTime(0.0001, t0);
-      popEnv.gain.linearRampToValueAtTime(0.14 - i * 0.03, t0 + 0.009);
-      popEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.085);
+      popEnv.gain.linearRampToValueAtTime(0.14, t0 + 0.008);
+      popEnv.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.075);
 
-      popSrc.connect(popLp);
-      popLp.connect(popEnv);
+      popSrc.connect(popBp);
+      popBp.connect(popEnv);
       popEnv.connect(this.masterGain);
+      popSrc.onended = () => {
+        try {
+          popSrc.disconnect();
+          popBp.disconnect();
+          popEnv.disconnect();
+        } catch {
+          // Already disconnected
+        }
+        this.activeOneShotVoices = Math.max(0, this.activeOneShotVoices - 1);
+      };
       popSrc.start(t0);
-      popSrc.stop(t0 + 0.10);
+      popSrc.stop(t0 + 0.09);
     }
   }
 
@@ -381,91 +387,85 @@ export class CarAudio {
     if (!this.initialized || !this.ctx) return;
 
     const now = this.ctx.currentTime;
-    this.liftoffCooldown = Math.max(0, this.liftoffCooldown - dt);
+    this.bovCooldown = Math.max(0, this.bovCooldown - dt);
 
     const rpm = telemetry.rpm;
-    const rpmNorm = Math.min(1, Math.max(0, (rpm - 950) / (telemetry.maxRpm - 950)));
+    const rpmNorm = Math.min(1, Math.max(0, (rpm - 900) / (telemetry.maxRpm - 900)));
 
-    // 1. Engine Audio (Custom loop override OR 13B-REW rotary synth)
+    // 1. RB26DETT Inline-6 Engine Note (custom MP3 override OR procedural 6-cylinder harmonic synth)
     if (
       this.usingCustomEngine &&
       this.customEngineSource &&
       this.customEngineGain &&
       this.customEngineFilter
     ) {
-      const pitchRate = 0.50 + rpmNorm * 1.65;
+      const pitchRate = 0.48 + rpmNorm * 1.68;
       this.customEngineSource.playbackRate.setTargetAtTime(pitchRate, now, 0.03);
       this.customEngineFilter.frequency.setTargetAtTime(
-        650 + rpmNorm * 2400 + telemetry.throttle * 2600,
+        620 + rpmNorm * 2500 + telemetry.throttle * 2600,
         now,
         0.04
       );
-      const vol = 0.24 + rpmNorm * 0.24 + telemetry.throttle * 0.20;
+      const vol = 0.24 + rpmNorm * 0.25 + telemetry.throttle * 0.20;
       this.customEngineGain.gain.setTargetAtTime(vol, now, 0.04);
     } else if (
+      this.oscSub &&
       this.oscH1 &&
       this.oscH15 &&
       this.oscH2 &&
       this.oscH3 &&
-      this.exhaustBandpass &&
-      this.exhaustWarmthLP &&
-      this.brapLfo &&
-      this.brapLfoDepth &&
-      this.rotaryGain
+      this.exhaustResonator &&
+      this.exhaustLowPass &&
+      this.engineGain
     ) {
-      // 13B 2-rotor firing fundamental: 2 combustion pulses per eccentric shaft revolution
-      const f0 = Math.max(32, (rpm / 60) * 2.0);
+      // 4-stroke inline-6 firing fundamental: 3 combustion events per crank revolution
+      const f0 = Math.max(38, (rpm / 60) * 3.0);
+      this.oscSub.frequency.setTargetAtTime(f0 * 0.5, now, 0.022);
       this.oscH1.frequency.setTargetAtTime(f0, now, 0.022);
       this.oscH15.frequency.setTargetAtTime(f0 * 1.5, now, 0.022);
       this.oscH2.frequency.setTargetAtTime(f0 * 2.0, now, 0.022);
       this.oscH3.frequency.setTargetAtTime(f0 * 3.0, now, 0.022);
 
-      // Resonant exhaust bandpass sweeps cleanly 360 Hz -> 1,180 Hz with RPM & throttle load
-      const bpFreq = 360 + rpmNorm * 580 + telemetry.throttle * 240;
-      this.exhaustBandpass.frequency.setTargetAtTime(bpFreq, now, 0.04);
-      this.exhaustWarmthLP.frequency.setTargetAtTime(1050 + rpmNorm * 1450 + telemetry.throttle * 450, now, 0.045);
+      // Load-reactive exhaust resonance: 240 Hz deep idle rumble -> 1,050 Hz raw screaming inline-6 wail at 8,200 RPM
+      const exhaustFreq = 240 + rpmNorm * 650 + telemetry.throttle * 160;
+      this.exhaustResonator.frequency.setTargetAtTime(exhaustFreq, now, 0.035);
+      this.exhaustLowPass.frequency.setTargetAtTime(
+        560 + rpmNorm * 1680 + telemetry.throttle * 680,
+        now,
+        0.04
+      );
 
-      // Subtle rhythmic rotary "brap-brap" idle pulse fading cleanly out above 1,800 RPM
-      const idleMask = Math.max(0, 1 - (rpm - 1250) / 550);
-      this.brapLfo.frequency.setTargetAtTime(5.4 + Math.max(0, rpm - 950) * 0.0025, now, 0.05);
-      this.brapLfoDepth.gain.setTargetAtTime(idleMask * 0.30, now, 0.06);
-
-      const engVol = 0.14 + rpmNorm * 0.14 + telemetry.throttle * 0.10;
-      this.rotaryGain.gain.setTargetAtTime(engVol, now, 0.035);
+      const engVol = 0.14 + rpmNorm * 0.15 + telemetry.throttle * 0.11;
+      this.engineGain.gain.setTargetAtTime(engVol, now, 0.03);
     }
 
-    // 2. Sequential Twin-Turbo Whistle (> 4,200 RPM under throttle)
+    // 2. High-Pitched Twin-Turbo Spool Whistle (smoothly audible past 3,600 RPM under throttle)
     const posBoost = Math.max(0, telemetry.boostBar);
     if (this.oscTurbo && this.turboGain) {
-      const turboMask = Math.max(0, Math.min(1, (rpm - 4200) / 1400));
-      const whistleFreq = 1950 + turboMask * 1650 + posBoost * 950;
-      this.oscTurbo.frequency.setTargetAtTime(whistleFreq, now, 0.05);
+      const turboMask = Math.max(0, Math.min(1, (rpm - 3600) / 1400));
+      const whistleFreq = 2100 + turboMask * 1750 + posBoost * 850;
+      this.oscTurbo.frequency.setTargetAtTime(whistleFreq, now, 0.045);
       this.turboGain.gain.setTargetAtTime(
-        Math.min(0.036, turboMask * posBoost * telemetry.throttle * 0.034),
+        Math.min(0.042, turboMask * posBoost * telemetry.throttle * 0.036),
         now,
-        0.055
+        0.05
       );
     }
 
-    // 3. Iconic RX-7 Cockpit Redline Shift Warning Beep (> 7,800 RPM)
-    if (this.beepGain) {
-      const beepActive = rpm >= 7800 && telemetry.gear >= 1;
-      this.beepGain.gain.setTargetAtTime(beepActive ? 0.038 : 0.0, now, 0.015);
-    }
+    // 3. BOV Flutter ("sututu") + Overrun Crackle on Gear Shifts & Throttle Lift-Off > 5,000 RPM (>= 0.45 s cooldown)
+    const gearChangedUp =
+      telemetry.gear > this.prevGear && this.prevGear >= 1 && rpm > 4800 && posBoost > 0.25;
+    const throttleLift =
+      this.prevThrottle > 0.52 && telemetry.throttle < 0.16 && rpm > 5000 && posBoost > 0.15;
 
-    // 4. BOV Flutter ("sututu") + 2-3 Muted Overrun Pops on sharp throttle lift > 5,500 RPM
-    if (
-      this.prevThrottle > 0.55 &&
-      telemetry.throttle < 0.16 &&
-      rpm > 5500 &&
-      this.liftoffCooldown <= 0
-    ) {
-      this.triggerLiftOffEvents(posBoost);
-      this.liftoffCooldown = 0.52;
+    if ((gearChangedUp || throttleLift) && this.bovCooldown <= 0) {
+      this.triggerBovAndOverrun(posBoost, gearChangedUp);
+      this.bovCooldown = 0.48;
     }
     this.prevThrottle = telemetry.throttle;
+    this.prevGear = telemetry.gear;
 
-    // 5. Smooth Band-Pass Filtered Tire Squeal (scaled strictly by lateral wheel slip — zero static hiss)
+    // 4. Smooth Band-Pass Filtered Tire Squeal (scaled strictly by real lateral wheel slip)
     const groundedFactor = telemetry.wheelContactCount > 0 ? 1 : 0;
     const slipActive = Math.max(0, telemetry.lateralSlip - 0.24) * groundedFactor;
 

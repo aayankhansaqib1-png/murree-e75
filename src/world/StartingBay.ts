@@ -201,8 +201,8 @@ export function buildStartingBay(
     dome.position.set(bx, 2.09, 0.08);
     group.add(dome);
 
-    const pl = new THREE.PointLight(0xff9d24, 4.2, 16, 1.8);
-    pl.position.set(bx, 2.22, 0.42);
+    const pl = new THREE.PointLight(0xff9d24, 1.4, 8.5, 2.0);
+    pl.position.set(bx, 2.22, 0.35);
     pl.castShadow = false;
     group.add(pl);
     beaconLights.push(pl);
@@ -220,8 +220,8 @@ export function buildStartingBay(
     elapsed += dt;
     // Gentle authentic amber highway hazard pulse (soft, never harsh glare)
     const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.8);
-    beaconMat.emissiveIntensity = 1.0 + pulse * 2.1;
-    const lightInt = 2.0 + pulse * 3.6;
+    beaconMat.emissiveIntensity = 0.8 + pulse * 1.4;
+    const lightInt = 0.7 + pulse * 1.2;
     for (const pl of beaconLights) {
       pl.intensity = lightInt;
     }

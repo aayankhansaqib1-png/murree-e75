@@ -1,13 +1,16 @@
 import * as THREE from 'three';
 
+// Shared low golden-hour sunset direction (warm peach sun sitting low ahead-left over the Himalayan valley)
+export const GOLDEN_SUN_DIR = new THREE.Vector3(-0.48, 0.19, 0.856).normalize();
+
 /**
- * Clean Midnight-Indigo HDRI Environment Map & Scenic Sky Dome:
- *  - Balanced HDRI reflections (zero blinding glare hotspots) for wet asphalt, car clearcoat & brushed steel
- *  - Deep crisp midnight-indigo sky gradient (#0b1526 -> #182942) with subtle moonlit clouds, stars,
- *    and layered blue Himalayan mountain silhouettes visible below and along the horizon
- *  - Sky sphere radius 460 m (safely inside camera.far = 550) rendered behind everything (depthTest: false)
+ * v0.5 Golden-Hour Semi-Realistic Sky Dome & PMREM Environment Map:
+ *  - Smooth procedural shader sky dome: warm golden-peach horizon (#f5a97f / #e88d72)
+ *    blending through soft dusty rose-lavender (#6b5b95) into deep twilight indigo (#1e2340) at zenith
+ *  - Soft glowing low sunset disc + high-altitude backlit twilight cloud wisps
+ *  - Matching PMREM HDRI so the R34 clearcoat paint reflects the golden-hour sky & warm horizon
  */
-export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
+export function createGoldenHourEnvironment(renderer: THREE.WebGLRenderer): {
   envMap: THREE.Texture;
   skyMesh: THREE.Mesh;
   updateSky: (dt: number) => void;
@@ -35,82 +38,76 @@ export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
     return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
   };
 
-  const fbm = (x: number, y: number): number => {
-    return (
-      0.5 * noise(x, y) +
-      0.25 * noise(x * 2.1, y * 2.1) +
-      0.15 * noise(x * 4.3, y * 4.3) +
-      0.1 * noise(x * 8.7, y * 8.7)
-    );
-  };
+  const fbm = (x: number, y: number): number =>
+    0.52 * noise(x, y) +
+    0.26 * noise(x * 2.1, y * 2.1) +
+    0.14 * noise(x * 4.3, y * 4.3) +
+    0.08 * noise(x * 8.5, y * 8.5);
+
+  // Linear color stops matching #f5a97f, #e88d72, #6b5b95, #1e2340
+  const colPeach = new THREE.Color(0xf5a97f);
+  const colCoral = new THREE.Color(0xe88d72);
+  const colLavender = new THREE.Color(0x6b5b95);
+  const colZenith = new THREE.Color(0x1e2340);
+  const colGround = new THREE.Color(0x3a2e39);
+  const tmpCol = new THREE.Color();
+  const dir = new THREE.Vector3();
 
   for (let y = 0; y < height; y++) {
     const v = 1.0 - y / (height - 1);
     const elevation = (v - 0.5) * Math.PI;
+    const cosElev = Math.cos(elevation);
+    const sinElev = Math.sin(elevation);
 
     for (let x = 0; x < width; x++) {
       const u = x / width;
       const azimuth = u * Math.PI * 2.0;
 
-      const nx = Math.cos(azimuth) * 2.4 + 5.0;
-      const nz = Math.sin(azimuth) * 2.4 + 5.0;
-      const cloud = fbm(nx + elevation * 1.4, nz - elevation * 1.2);
+      dir.set(cosElev * Math.cos(azimuth), sinElev, cosElev * Math.sin(azimuth));
+      const sunDot = Math.max(0, dir.dot(GOLDEN_SUN_DIR));
+      const cloud = fbm(dir.x * 2.4 + 4.2, dir.z * 2.4 - 1.7);
 
-      let r = 0.018;
-      let g = 0.032;
-      let b = 0.056;
+      if (elevation >= -0.04) {
+        const t = THREE.MathUtils.clamp((elevation + 0.04) / (Math.PI * 0.5), 0, 1);
 
-      if (elevation >= -0.05) {
-        const skyT = Math.max(0, Math.min(1, (elevation + 0.05) / (Math.PI * 0.5)));
+        // Horizon peach/coral -> rose-lavender mid-sky -> twilight indigo zenith
+        const horizonMix = tmpCol.copy(colCoral).lerp(colPeach, Math.pow(sunDot, 1.5));
+        if (t < 0.34) {
+          horizonMix.lerp(colLavender, THREE.MathUtils.smoothstep(t, 0.02, 0.34));
+        } else {
+          horizonMix
+            .copy(colLavender)
+            .lerp(colZenith, THREE.MathUtils.smoothstep(t, 0.34, 0.88));
+        }
 
-        // Crisp midnight-indigo gradient (#182942 horizon -> #0b1526 zenith)
-        r = THREE.MathUtils.lerp(0.052, 0.016, Math.pow(skyT, 0.65));
-        g = THREE.MathUtils.lerp(0.088, 0.030, Math.pow(skyT, 0.65));
-        b = THREE.MathUtils.lerp(0.152, 0.064, Math.pow(skyT, 0.65));
+        let r = horizonMix.r;
+        let g = horizonMix.g;
+        let b = horizonMix.b;
 
-        const moonDirDiff = Math.acos(
-          Math.max(
-            -1,
-            Math.min(
-              1,
-              Math.cos(elevation) * Math.cos(0.48) * Math.cos(azimuth - 1.15) +
-                Math.sin(elevation) * Math.sin(0.48)
-            )
-          )
-        );
-        const moonHalo = Math.exp(-moonDirDiff * 2.6) * (0.45 + 0.55 * cloud);
-        const moonCore = Math.exp(-moonDirDiff * 16.0) * 2.6;
+        // Soft glowing golden sunset halo & crisp solar reflection highlight for car clearcoat
+        const sunHalo = Math.pow(sunDot, 5.0) * 0.72;
+        const sunGlow = Math.pow(sunDot, 28.0) * 1.45;
+        const sunCore = Math.pow(sunDot, 180.0) * 3.8;
+        const cloudWarm = Math.exp(-Math.pow((t - 0.14) / 0.12, 2)) * cloud * 0.28;
 
-        // Soft controlled silver-blue moonlight band (no blinding white blowout)
-        const upperMoonBand =
-          Math.exp(-Math.pow((elevation - 0.55) / 0.22, 2.0)) *
-          (0.32 + 0.42 * cloud);
+        r += sunHalo * 1.0 + sunGlow * 1.05 + sunCore * 1.15 + cloudWarm * 0.95;
+        g += sunHalo * 0.68 + sunGlow * 0.78 + sunCore * 0.96 + cloudWarm * 0.58;
+        b += sunHalo * 0.44 + sunGlow * 0.52 + sunCore * 0.72 + cloudWarm * 0.45;
 
-        r += moonHalo * 0.26 + moonCore * 0.42 + upperMoonBand * 0.22;
-        g += moonHalo * 0.36 + moonCore * 0.50 + upperMoonBand * 0.30;
-        b += moonHalo * 0.52 + moonCore * 0.64 + upperMoonBand * 0.44;
-
-        // Subtle warm valley-horizon amber glow
-        const horizonStreak = Math.exp(-Math.pow((elevation - 0.03) / 0.06, 2.0));
-        const streakPattern =
-          0.45 + 0.55 * Math.pow(Math.max(0, Math.sin(azimuth * 3.0 + 0.5) * 0.5 + 0.5), 1.6);
-        const amber = horizonStreak * streakPattern * (0.42 + 0.38 * cloud);
-
-        r += amber * 0.72;
-        g += amber * 0.42;
-        b += amber * 0.14;
+        const idx = (y * width + x) * 4;
+        data[idx] = r;
+        data[idx + 1] = g;
+        data[idx + 2] = b;
+        data[idx + 3] = 1.0;
       } else {
-        const downT = Math.min(1, -elevation / (Math.PI * 0.5));
-        r = THREE.MathUtils.lerp(0.030, 0.010, downT);
-        g = THREE.MathUtils.lerp(0.044, 0.016, downT);
-        b = THREE.MathUtils.lerp(0.072, 0.028, downT);
+        const downT = THREE.MathUtils.clamp((-elevation - 0.04) / (Math.PI * 0.46), 0, 1);
+        tmpCol.copy(colCoral).multiplyScalar(0.55).lerp(colGround, Math.pow(downT, 0.55));
+        const idx = (y * width + x) * 4;
+        data[idx] = tmpCol.r;
+        data[idx + 1] = tmpCol.g;
+        data[idx + 2] = tmpCol.b;
+        data[idx + 3] = 1.0;
       }
-
-      const idx = (y * width + x) * 4;
-      data[idx] = r;
-      data[idx + 1] = g;
-      data[idx + 2] = b;
-      data[idx + 3] = 1.0;
     }
   }
 
@@ -127,9 +124,9 @@ export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
   equirect.dispose();
   pmrem.dispose();
 
-  // Sky Dome kept at 460 m radius (strictly inside camera.far = 550) with depthTest: false so it never clips
+  // Procedural Golden-Hour Sky Dome (radius 360 m, safely inside mobile far=450 & desktop far=700, depthTest: false)
   const uSkyTime = { value: 0 };
-  const skyGeo = new THREE.SphereGeometry(460, 40, 24);
+  const skyGeo = new THREE.SphereGeometry(360, 40, 24);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
@@ -137,6 +134,7 @@ export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
     fog: false,
     uniforms: {
       uTime: uSkyTime,
+      uSunDir: { value: GOLDEN_SUN_DIR.clone() },
     },
     vertexShader: /* glsl */ `
       varying vec3 vDir;
@@ -147,18 +145,13 @@ export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform vec3 uSunDir;
       varying vec3 vDir;
 
       float hash21(vec2 p) {
         p = fract(p * vec2(234.34, 435.345));
         p += dot(p, p + 34.23);
         return fract(p.x * p.y);
-      }
-
-      float hash31(vec3 p) {
-        p = fract(p * 0.3183099 + 0.1);
-        p *= 17.0;
-        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
       }
 
       float noise(vec2 p) {
@@ -173,80 +166,53 @@ export function createStormyNightEnvironment(renderer: THREE.WebGLRenderer): {
       }
 
       float fbm(vec2 p) {
-        return 0.52 * noise(p) + 0.28 * noise(p * 2.13) + 0.13 * noise(p * 4.41) + 0.07 * noise(p * 8.9);
-      }
-
-      // Smooth Himalayan mountain ridge height profile along azimuth angle
-      float ridgeLine(float az, float freq, float phase) {
-        float x = az * freq + phase;
-        float r1 = 1.0 - abs(sin(x) * 0.65 + sin(x * 2.3 + 1.1) * 0.35);
-        float r2 = 1.0 - abs(cos(x * 4.1 - 0.7));
-        return r1 * 0.70 + r2 * 0.30;
+        return 0.52 * noise(p) + 0.27 * noise(p * 2.15) + 0.14 * noise(p * 4.4) + 0.07 * noise(p * 8.8);
       }
 
       void main() {
         vec3 d = normalize(vDir);
         float elev = d.y;
-        float az = atan(d.z, d.x);
+        float sunDot = max(0.0, dot(d, normalize(uSunDir)));
 
-        // Deep crisp midnight-indigo sky gradient: #0b1526 (zenith) -> #182942 (horizon)
-        vec3 zenithCol = vec3(0.011, 0.025, 0.056);   // linear approx of #0b1526
-        vec3 horizonCol = vec3(0.032, 0.068, 0.132);  // linear approx of #182942
-        vec3 deepValleyCol = vec3(0.014, 0.028, 0.054);
+        // Linear approximations of requested v0.5 golden-hour palette:
+        // #f5a97f (golden-peach), #e88d72 (warm coral-peach), #6b5b95 (dusty rose-lavender), #1e2340 (twilight indigo)
+        vec3 peachCol    = vec3(0.915, 0.405, 0.215);
+        vec3 coralCol    = vec3(0.810, 0.265, 0.168);
+        vec3 lavenderCol = vec3(0.148, 0.105, 0.305);
+        vec3 zenithCol   = vec3(0.013, 0.017, 0.052);
+        vec3 lowerHaze   = vec3(0.320, 0.195, 0.255);
 
-        vec3 col = mix(horizonCol, zenithCol, smoothstep(-0.02, 0.62, elev));
+        vec3 horizonCol = mix(coralCol, peachCol, pow(sunDot, 1.4));
 
-        if (elev > -0.04) {
-          vec2 cloudUv1 = d.xz / (max(0.10, elev + 0.24)) * 1.15 + vec2(uTime * 0.0028, uTime * 0.0014);
-          vec2 cloudUv2 = d.xz / (max(0.10, elev + 0.28)) * 2.35 - vec2(uTime * 0.0018, 0.0);
-          float c1 = fbm(cloudUv1);
-          float c2 = fbm(cloudUv2);
-          float cloudDensity = smoothstep(0.42, 0.78, c1 * 0.68 + c2 * 0.32) * smoothstep(-0.02, 0.16, elev);
+        // Smooth vertical sky gradient
+        vec3 col = mix(horizonCol, lavenderCol, smoothstep(-0.01, 0.26, elev));
+        col = mix(col, zenithCol, smoothstep(0.22, 0.72, elev));
 
-          // Crisp stars peeking through clear midnight-indigo sky
-          vec3 starCell = floor(d * 260.0);
-          float starSeed = hash31(starCell);
-          if (starSeed > 0.991 && elev > 0.07) {
-            vec3 cellCenter = normalize(starCell + 0.5);
-            float angDist = length(d - cellCenter) * 260.0;
-            float starSpot = smoothstep(0.44, 0.05, angDist);
-            float twinkle = 0.72 + 0.28 * sin(uTime * (2.0 + starSeed * 5.0) + starSeed * 40.0);
-            float clearSkyMask = 1.0 - smoothstep(0.24, 0.64, cloudDensity);
-            vec3 starTint = mix(vec3(0.76, 0.87, 1.0), vec3(1.0, 0.92, 0.78), fract(starSeed * 37.0));
-            col += starTint * starSpot * twinkle * clearSkyMask * smoothstep(0.07, 0.24, elev) * 0.62;
-          }
+        // Soft glowing low golden sunset disc + warm atmospheric scattering halo
+        float sunGlowWide = pow(sunDot, 4.0) * 0.36;
+        float sunGlowTight = pow(sunDot, 22.0) * 0.48;
+        float sunDisc = smoothstep(0.9968, 0.9990, sunDot);
+        vec3 sunWarm = vec3(1.00, 0.68, 0.40);
+        vec3 sunCore = vec3(1.45, 1.18, 0.88);
+        col += sunWarm * (sunGlowWide + sunGlowTight) * smoothstep(-0.06, 0.06, elev);
+        col = mix(col, sunCore, sunDisc * smoothstep(-0.03, 0.03, elev));
 
-          vec3 moonDir = normalize(vec3(0.38, 0.42, 0.82));
-          float mDot = max(0.0, dot(d, moonDir));
-          vec3 silverCloud = vec3(0.048, 0.084, 0.148) + vec3(0.10, 0.16, 0.25) * pow(mDot, 4.0);
-          col = mix(col, silverCloud, cloudDensity * 0.52);
-
-          col += vec3(0.10, 0.15, 0.24) * pow(mDot, 10.0) * (1.0 - cloudDensity * 0.4);
-          col += vec3(0.34, 0.44, 0.60) * pow(mDot, 180.0) * (1.0 - cloudDensity * 0.6);
-
-          // Subtle warm golden city-glow mist on distant Islamabad valley horizon
-          float cityDome = exp(-pow((elev - 0.005) / 0.075, 2.0)) * max(0.0, d.x * 0.65 + d.z * 0.35 + 0.35);
-          col += vec3(0.085, 0.050, 0.018) * cityDome * (0.65 + 0.35 * c1);
+        // Subtle sunlit high-altitude twilight cloud wisps
+        if (elev > 0.01) {
+          vec2 cUv1 = d.xz / (elev + 0.22) * 0.95 + vec2(uTime * 0.0022, uTime * 0.0010);
+          vec2 cUv2 = d.xz / (elev + 0.26) * 2.10 - vec2(uTime * 0.0015, 0.0);
+          float c = fbm(cUv1) * 0.68 + fbm(cUv2) * 0.32;
+          float cloudMask = smoothstep(0.46, 0.78, c) * smoothstep(0.02, 0.14, elev) * (1.0 - smoothstep(0.42, 0.75, elev));
+          vec3 cloudShadow = mix(vec3(0.20, 0.14, 0.28), vec3(0.68, 0.34, 0.28), pow(sunDot, 2.0));
+          vec3 cloudLit = mix(vec3(0.88, 0.44, 0.30), vec3(1.12, 0.76, 0.48), pow(sunDot, 3.0));
+          vec3 cloudCol = mix(cloudShadow, cloudLit, smoothstep(0.48, 0.76, c) * (0.35 + 0.65 * pow(sunDot, 1.6)));
+          col = mix(col, cloudCol, cloudMask * 0.46);
         }
 
-        // 3 Layered Distant Blue Himalayan Mountain Silhouettes framing the valley horizon
-        // Far pale-indigo range
-        float farPeak = 0.015 + 0.068 * ridgeLine(az, 3.0, 0.4);
-        float farMask = 1.0 - smoothstep(farPeak - 0.006, farPeak + 0.006, elev);
-        vec3 farRidgeCol = mix(vec3(0.022, 0.048, 0.095), vec3(0.036, 0.068, 0.125), smoothstep(-0.08, farPeak, elev));
-        col = mix(col, farRidgeCol, farMask * 0.88);
-
-        // Mid layered mountain range
-        float midPeak = -0.025 + 0.060 * ridgeLine(az, 4.5, 2.1);
-        float midMask = 1.0 - smoothstep(midPeak - 0.006, midPeak + 0.006, elev);
-        vec3 midRidgeCol = mix(vec3(0.015, 0.034, 0.068), vec3(0.026, 0.052, 0.098), smoothstep(-0.14, midPeak, elev));
-        col = mix(col, midRidgeCol, midMask * 0.94);
-
-        // Lower foreground valley foothills blending cleanly into deep valley basin
-        float lowPeak = -0.075 + 0.048 * ridgeLine(az, 6.0, 4.3);
-        float lowMask = 1.0 - smoothstep(lowPeak - 0.007, lowPeak + 0.007, elev);
-        vec3 lowRidgeCol = mix(deepValleyCol, vec3(0.018, 0.038, 0.072), smoothstep(-0.32, lowPeak, elev));
-        col = mix(col, lowRidgeCol, lowMask);
+        // Below-horizon soft dusty lavender-peach haze blending seamlessly with FogExp2(0x9e7b8f)
+        if (elev < 0.02) {
+          col = mix(lowerHaze, col, smoothstep(-0.18, 0.02, elev));
+        }
 
         gl_FragColor = vec4(col, 1.0);
       }

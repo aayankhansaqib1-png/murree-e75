@@ -1,6 +1,12 @@
 import { PhysicsTuningParams, SpawnDirection, VehicleTelemetry } from '../types';
 import { VirtualControlKey } from '../input/InputManager';
 import { detectMobileDevice } from '../graphics/SceneManager';
+import {
+  enterFullscreenLandscape,
+  isFullscreenActive,
+  PwaInstallController,
+  toggleFullscreenLandscape,
+} from './MobilePwa';
 
 export interface HudCallbacks {
   onToggleSpawn: () => SpawnDirection;
@@ -8,13 +14,15 @@ export interface HudCallbacks {
   onFullRestart: () => void;
   onCycleCamera: () => string;
   onToggleWeather: () => boolean;
+  onToggleWipers: () => boolean;
   onToggleMute: () => boolean;
   onTuningChange: (params: PhysicsTuningParams) => void;
   onVirtualControl: (control: VirtualControlKey, active: boolean) => void;
   onVirtualThrottle: (value: number) => void;
+  onDriveStart?: () => void;
 }
 
-const DIAL_MAX_RPM = 9000;
+const DIAL_MAX_RPM = 10000;
 const REDLINE_RPM = 8000;
 const START_DEG = 150; // 8 o'clock in SVG coords (+X right, +Y down)
 const SWEEP_DEG = 240; // 240 deg clockwise to 4 o'clock
@@ -41,9 +49,9 @@ function describeArc(cx: number, cy: number, r: number, startDeg: number, endDeg
 
 function buildFh4TicksMarkup(): string {
   const parts: string[] = [];
-  for (let i = 0; i <= 18; i++) {
+  for (let i = 0; i <= 20; i++) {
     const val = i * 0.5;
-    const frac = val / 9;
+    const frac = val / 10;
     const deg = START_DEG + frac * SWEEP_DEG;
     const isMajor = i % 2 === 0;
     const isRed = val >= 8.0;
@@ -76,6 +84,7 @@ function buildFh4TicksMarkup(): string {
  */
 export class HudController {
   private readonly root: HTMLElement;
+  private readonly fh4HudEl: HTMLElement;
   private readonly speedEl: HTMLElement;
   private readonly gearEl: HTMLElement;
   private readonly gearBadgeEl: HTMLElement;
@@ -90,8 +99,10 @@ export class HudController {
   private readonly btnCam: HTMLButtonElement;
   private readonly btnTune: HTMLButtonElement;
   private readonly btnWeather: HTMLButtonElement;
+  private readonly btnWipers: HTMLButtonElement;
   private readonly btnMute: HTMLButtonElement;
   private readonly btnMobile: HTMLButtonElement;
+  private readonly btnFullscreen: HTMLButtonElement;
 
   private readonly gasBtn: HTMLButtonElement;
   private readonly gasSvg: SVGSVGElement;
@@ -101,8 +112,17 @@ export class HudController {
   private readonly loadingOverlay: HTMLElement;
   private readonly loadingBar: HTMLElement;
   private readonly loadingText: HTMLElement;
+  private readonly startActionsEl: HTMLElement;
+  private readonly btnStartDrive: HTMLButtonElement;
+  private readonly btnStartInstall: HTMLButtonElement;
+  private readonly drawerInstallWrap: HTMLElement;
+  private readonly btnDrawerInstall: HTMLButtonElement;
+  private readonly btnPortraitFullscreen: HTMLButtonElement;
+  private readonly profilerEl: HTMLElement;
+  private readonly pwaInstall = new PwaInstallController();
 
   private drawerOpen = false;
+  private profilerVisible = true;
   private mobileMode = false;
   private gasPointerId: number | null = null;
   private currentGasValue = 0;
@@ -142,14 +162,45 @@ export class HudController {
       <!-- Loading Curtain -->
       <div class="e75-loading" id="e75-loading">
         <div class="e75-loading-card">
-          <div class="e75-route-tag">MURREE EXPRESSWAY // 13B-REW</div>
-          <h1>E-75 MURREE // <span>VEILSIDE RX-7 FD3S</span></h1>
-          <p class="e75-sub">6.5 KM CHARRA PANI → GHORA GALI • RAPIER3D RWD SIMULATION</p>
+          <div class="e75-route-tag">MURREE EXPRESSWAY // GOLDEN HOUR</div>
+          <h1>E-75 MURREE // <span>SKYLINE GT-R R34</span></h1>
+          <p class="e75-sub">6.5 KM CHARRA PANI → GHORA GALI • RAPIER3D SIMULATION</p>
           <div class="e75-progress-track">
             <div class="e75-progress-fill" id="e75-loading-bar"></div>
           </div>
           <div class="e75-loading-status" id="e75-loading-status">Initializing engine...</div>
+          <div class="e75-start-actions" id="e75-start-actions">
+            <button type="button" class="e75-btn-drive" id="btn-start-drive">DRIVE</button>
+            <button type="button" class="e75-install-btn is-hidden" id="btn-start-install">
+              <svg viewBox="0 0 24 24" class="e75-ic">
+                <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Install App</span>
+            </button>
+          </div>
         </div>
+      </div>
+
+      <!-- Portrait Orientation Blocker Overlay (mobile touch devices in portrait) -->
+      <div class="e75-portrait-blocker" id="e75-portrait-blocker" role="dialog" aria-modal="true" aria-label="Rotate device to landscape">
+        <div class="e75-portrait-card">
+          <svg viewBox="0 0 64 64" class="e75-rotate-icon" aria-hidden="true">
+            <rect x="20" y="10" width="24" height="44" rx="4.5" fill="none" stroke="currentColor" stroke-width="2.8"/>
+            <line x1="29" y1="48" x2="35" y2="48" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M11 26 A22 22 0 0 1 26 11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M11 26 L7 21 M11 26 L16 23" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+          <div class="e75-portrait-title">Rotate your phone to Landscape to drive</div>
+          <p class="e75-portrait-sub">E-75 Murree uses full widescreen pedals and steering for precision mountain driving.</p>
+          <button type="button" class="e75-portrait-btn" id="btn-portrait-fullscreen">
+            Enter Fullscreen Landscape
+          </button>
+        </div>
+      </div>
+
+      <!-- Unobtrusive Top-Left Live Micro-Profiler Pill (P key, default ON for testing) -->
+      <div class="e75-profiler-pill" id="e75-profiler" title="Press P to toggle profiler">
+        -- FPS | -- ms | Phys -- ms | -- DC | --k Tris
       </div>
 
       <!-- Consolidated Top-Left Minimal Utility Icon Row (all 7 controls in one tight horizontal strip) -->
@@ -165,10 +216,17 @@ export class HudController {
             <path d="M3 3v5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
-        <button class="e75-icon-btn" id="btn-cam" title="Cycle Camera: CHASE (C)" aria-label="Cycle Camera">
+        <button class="e75-icon-btn" id="btn-cam" title="Camera: COCKPIT (C)" aria-label="Cycle Camera">
           <svg viewBox="0 0 24 24" class="e75-ic">
             <path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h8A2.5 2.5 0 0 1 16 8.5v7a2.5 2.5 0 0 1-2.5 2.5h-8A2.5 2.5 0 0 1 3 15.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.9"/>
             <path d="M16 10.2l5-2.7v9l-5-2.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="e75-icon-btn" id="btn-wipers" title="Windshield Wipers: OFF (X)" aria-label="Toggle Windshield Wipers">
+          <svg viewBox="0 0 24 24" class="e75-ic">
+            <path d="M3.5 14.5A10.5 10.5 0 0 1 20.5 14.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M12 18.5L16.8 8.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="12" cy="18.5" r="1.6" fill="currentColor"/>
           </svg>
         </button>
         <button class="e75-icon-btn" id="btn-tune" title="Live Physics Tuning (T)" aria-label="Physics Tuning">
@@ -198,10 +256,18 @@ export class HudController {
             <line x1="10.5" y1="18" x2="13.5" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
           </svg>
         </button>
+        <button class="e75-icon-btn" id="btn-fullscreen" title="Toggle Fullscreen (⛶)" aria-label="Toggle Fullscreen">
+          <svg viewBox="0 0 24 24" class="e75-ic" id="ic-fs-enter">
+            <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg viewBox="0 0 24 24" class="e75-ic is-hidden" id="ic-fs-exit">
+            <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
       </nav>
 
-      <!-- Forza Horizon 4 Floating Top-Right Tachometer & Speedometer (NO box/card!) -->
-      <section class="fh4-hud" aria-label="Speedometer">
+      <!-- Forza Horizon 4 Floating Top-Right Tachometer (auto-hidden in Cockpit View since 3D RX-7 gauges work!) -->
+      <section class="fh4-hud is-hidden" id="fh4-hud" aria-label="Speedometer">
         <svg class="fh4-svg" viewBox="0 0 220 144" overflow="visible">
           <defs>
             <filter id="fh4-glow-w" x="-40%" y="-40%" width="180%" height="180%">
@@ -286,11 +352,20 @@ export class HudController {
           <button class="e75-reset-tune" id="btn-tune-defaults">DEFAULTS</button>
         </div>
         <div class="e75-sliders" id="e75-sliders"></div>
+        <div class="e75-drawer-install-wrap is-hidden" id="e75-drawer-install-wrap">
+          <button type="button" class="e75-install-btn" id="btn-drawer-install">
+            <svg viewBox="0 0 24 24" class="e75-ic">
+              <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Install App</span>
+          </button>
+        </div>
         <div class="e75-controls-hint">
           <span><b>WASD</b> Drive</span>
           <span><b>SPACE</b> Drift</span>
+          <span><b>C</b> Camera</span>
+          <span><b>X</b> Wipers</span>
           <span><b>R</b> Recover</span>
-          <span><b>⇧R</b> Restart</span>
           <span><b>Q / E</b> Shift</span>
         </div>
       </aside>
@@ -441,6 +516,7 @@ export class HudController {
 
     container.appendChild(this.root);
 
+    this.fh4HudEl = this.root.querySelector('#fh4-hud')!;
     this.speedEl = this.root.querySelector('#e75-speed')!;
     this.gearEl = this.root.querySelector('#e75-gear')!;
     this.gearBadgeEl = this.root.querySelector('#fh4-gear-badge')!;
@@ -455,8 +531,10 @@ export class HudController {
     this.btnCam = this.root.querySelector('#btn-cam')!;
     this.btnTune = this.root.querySelector('#btn-tune')!;
     this.btnWeather = this.root.querySelector('#btn-weather')!;
+    this.btnWipers = this.root.querySelector('#btn-wipers')!;
     this.btnMute = this.root.querySelector('#btn-mute')!;
     this.btnMobile = this.root.querySelector('#btn-mobile')!;
+    this.btnFullscreen = this.root.querySelector('#btn-fullscreen')!;
 
     this.gasBtn = this.root.querySelector('#cpm2-gas-pedal')!;
     this.gasSvg = this.root.querySelector('#cpm2-gas-svg')!;
@@ -468,6 +546,13 @@ export class HudController {
     this.loadingOverlay = this.root.querySelector('#e75-loading')!;
     this.loadingBar = this.root.querySelector('#e75-loading-bar')!;
     this.loadingText = this.root.querySelector('#e75-loading-status')!;
+    this.startActionsEl = this.root.querySelector('#e75-start-actions')!;
+    this.btnStartDrive = this.root.querySelector('#btn-start-drive')!;
+    this.btnStartInstall = this.root.querySelector('#btn-start-install')!;
+    this.drawerInstallWrap = this.root.querySelector('#e75-drawer-install-wrap')!;
+    this.btnDrawerInstall = this.root.querySelector('#btn-drawer-install')!;
+    this.btnPortraitFullscreen = this.root.querySelector('#btn-portrait-fullscreen')!;
+    this.profilerEl = this.root.querySelector('#e75-profiler')!;
 
     const btnRecover = this.root.querySelector('#btn-recover') as HTMLButtonElement;
 
@@ -495,6 +580,10 @@ export class HudController {
       this.handleWeatherToggle();
       this.btnWeather.blur();
     });
+    this.btnWipers.addEventListener('click', () => {
+      this.handleWipersToggle();
+      this.btnWipers.blur();
+    });
     this.btnMute.addEventListener('click', () => {
       this.handleMuteToggle();
       this.btnMute.blur();
@@ -502,6 +591,46 @@ export class HudController {
     this.btnMobile.addEventListener('click', () => {
       this.setMobileMode(!this.mobileMode);
       this.btnMobile.blur();
+    });
+
+    const syncFullscreenIcon = (): void => {
+      const active = isFullscreenActive();
+      this.btnFullscreen.classList.toggle('is-active', active);
+      this.btnFullscreen.title = active ? 'Exit Fullscreen' : 'Enter Fullscreen Landscape';
+      this.root.querySelector('#ic-fs-enter')?.classList.toggle('is-hidden', active);
+      this.root.querySelector('#ic-fs-exit')?.classList.toggle('is-hidden', !active);
+    };
+
+    this.btnFullscreen.addEventListener('click', () => {
+      void toggleFullscreenLandscape().finally(syncFullscreenIcon);
+      this.btnFullscreen.blur();
+    });
+    document.addEventListener('fullscreenchange', syncFullscreenIcon);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenIcon);
+    syncFullscreenIcon();
+
+    this.btnPortraitFullscreen.addEventListener('click', () => {
+      this.callbacks.onDriveStart?.();
+      void enterFullscreenLandscape().finally(syncFullscreenIcon);
+    });
+
+    this.btnStartDrive.addEventListener('click', () => {
+      this.callbacks.onDriveStart?.();
+      if (this.mobileMode || detectMobileDevice()) {
+        void enterFullscreenLandscape().finally(syncFullscreenIcon);
+      }
+      this.hideLoading();
+    });
+
+    const handleInstallClick = (): void => {
+      void this.pwaInstall.promptInstall();
+    };
+    this.btnStartInstall.addEventListener('click', handleInstallClick);
+    this.btnDrawerInstall.addEventListener('click', handleInstallClick);
+
+    this.pwaInstall.onAvailabilityChange((available) => {
+      this.btnStartInstall.classList.toggle('is-hidden', !available);
+      this.drawerInstallWrap.classList.toggle('is-hidden', !available);
     });
 
     this.bindTouchControls();
@@ -744,19 +873,19 @@ export class HudController {
       },
       {
         key: 'enginePower',
-        label: '13B-REW Power Output',
+        label: 'RB26DETT Power Output',
         min: 0.70,
         max: 1.50,
         step: 0.05,
-        format: (v) => `${Math.round(v * 280)} PS`,
+        format: (v) => `${Math.round(v * 480)} HP`,
       },
       {
         key: 'fogDensity',
-        label: 'Mountain Mist Density',
-        min: 0.0010,
-        max: 0.0080,
-        step: 0.0002,
-        format: (v) => `${(v * 1000).toFixed(1)}`,
+        label: 'Sunset Haze Density',
+        min: 0.0005,
+        max: 0.0045,
+        step: 0.0001,
+        format: (v) => `${(v * 1000).toFixed(2)}`,
       },
     ];
 
@@ -772,7 +901,7 @@ export class HudController {
       row.innerHTML = `
         <div class="e75-slider-top">
           <span>${sp.label}</span>
-          <span class="e75-slider-val">${sp.format(current[sp.key])}</span>
+          <span class="e75-slider-val">${sp.format(current[sp.key] as number)}</span>
         </div>
         <input type="range" min="${sp.min}" max="${sp.max}" step="${sp.step}" value="${current[sp.key]}" />
       `;
@@ -781,7 +910,7 @@ export class HudController {
 
       input.addEventListener('input', () => {
         const val = parseFloat(input.value);
-        current[sp.key] = val;
+        (current as unknown as Record<string, number | boolean>)[sp.key] = val;
         if (sp.key === 'dampingCompression') {
           current.dampingRelaxation = +(val * 1.1).toFixed(2);
         }
@@ -793,13 +922,84 @@ export class HudController {
       inputs.set(sp.key, { input, valEl, fmt: sp.format });
     }
 
+    // Half-Res Sunset Bloom Toggle (default OFF for native MSAA direct rendering & 60 FPS)
+    const bloomRow = document.createElement('div');
+    bloomRow.className = 'e75-toggle-row';
+    bloomRow.innerHTML = `
+      <span>Sunset Bloom (Post-FX)</span>
+      <button type="button" class="e75-toggle-pill ${current.bloomEnabled ? 'is-on' : ''}" id="btn-toggle-bloom">
+        ${current.bloomEnabled ? 'ON' : 'OFF'}
+      </button>
+    `;
+    const bloomBtn = bloomRow.querySelector('#btn-toggle-bloom') as HTMLButtonElement;
+    bloomBtn.addEventListener('click', () => {
+      current.bloomEnabled = !current.bloomEnabled;
+      bloomBtn.classList.toggle('is-on', current.bloomEnabled);
+      bloomBtn.textContent = current.bloomEnabled ? 'ON' : 'OFF';
+      this.callbacks.onTuningChange({ ...current });
+      bloomBtn.blur();
+    });
+    host.appendChild(bloomRow);
+
+    // Motion Blur Toggle inside T settings drawer (default OFF for native MSAA direct render)
+    const blurRow = document.createElement('div');
+    blurRow.className = 'e75-toggle-row';
+    blurRow.innerHTML = `
+      <span>Speed Motion Blur</span>
+      <button type="button" class="e75-toggle-pill ${current.motionBlurEnabled ? 'is-on' : ''}" id="btn-toggle-mblur">
+        ${current.motionBlurEnabled ? 'ON' : 'OFF'}
+      </button>
+    `;
+    const blurBtn = blurRow.querySelector('#btn-toggle-mblur') as HTMLButtonElement;
+    blurBtn.addEventListener('click', () => {
+      current.motionBlurEnabled = !current.motionBlurEnabled;
+      blurBtn.classList.toggle('is-on', current.motionBlurEnabled);
+      blurBtn.textContent = current.motionBlurEnabled ? 'ON' : 'OFF';
+      this.callbacks.onTuningChange({ ...current });
+      blurBtn.blur();
+    });
+    host.appendChild(blurRow);
+
+    // Render Scale Selector (1.0x / 1.25x / 1.5x)
+    const scaleRow = document.createElement('div');
+    scaleRow.className = 'e75-toggle-row';
+    scaleRow.innerHTML = `
+      <span>Render Scale</span>
+      <div class="e75-scale-group">
+        <button type="button" class="e75-toggle-pill ${Math.abs(current.renderScale - 1.0) < 0.01 ? 'is-on' : ''}" data-scale="1">1.0x</button>
+        <button type="button" class="e75-toggle-pill ${Math.abs(current.renderScale - 1.25) < 0.01 ? 'is-on' : ''}" data-scale="1.25">1.25x</button>
+        <button type="button" class="e75-toggle-pill ${Math.abs(current.renderScale - 1.5) < 0.01 ? 'is-on' : ''}" data-scale="1.5">1.5x</button>
+      </div>
+    `;
+    const scaleBtns = Array.from(scaleRow.querySelectorAll<HTMLButtonElement>('[data-scale]'));
+    const syncScaleButtons = (): void => {
+      for (const b of scaleBtns) {
+        b.classList.toggle('is-on', Math.abs(Number(b.dataset.scale) - current.renderScale) < 0.01);
+      }
+    };
+    for (const b of scaleBtns) {
+      b.addEventListener('click', () => {
+        current.renderScale = Number(b.dataset.scale);
+        syncScaleButtons();
+        this.callbacks.onTuningChange({ ...current });
+        b.blur();
+      });
+    }
+    host.appendChild(scaleRow);
+
     const resetBtn = this.root.querySelector('#btn-tune-defaults') as HTMLButtonElement;
     resetBtn.addEventListener('click', () => {
       Object.assign(current, defaults);
       for (const [k, item] of inputs.entries()) {
-        item.input.value = String(current[k]);
-        item.valEl.textContent = item.fmt(current[k]);
+        const val = current[k] as number;
+        item.input.value = String(val);
+        item.valEl.textContent = item.fmt(val);
       }
+      bloomBtn.classList.toggle('is-on', current.bloomEnabled);
+      bloomBtn.textContent = current.bloomEnabled ? 'ON' : 'OFF';
+      blurBtn.classList.toggle('is-on', current.motionBlurEnabled);
+      blurBtn.textContent = current.motionBlurEnabled ? 'ON' : 'OFF';
+      syncScaleButtons();
       this.callbacks.onTuningChange({ ...current });
       resetBtn.blur();
     });
@@ -834,6 +1034,17 @@ export class HudController {
     this.btnWeather.title = heavy ? 'Rain & Mist: ON (F)' : 'Rain & Mist: CLEAR (F)';
   }
 
+  public handleWipersToggle(): void {
+    const active = this.callbacks.onToggleWipers();
+    this.btnWipers.classList.toggle('is-active', active);
+    this.btnWipers.title = active ? 'Windshield Wipers: ON (X)' : 'Windshield Wipers: OFF (X)';
+  }
+
+  public setCockpitMode(isCockpit: boolean): void {
+    // Hide floating FH4 gauge while in Cockpit View (real 3D RX-7 gauges work!); show in Chase/Bumper/Orbit
+    this.fh4HudEl.classList.toggle('is-hidden', isCockpit);
+  }
+
   public handleMuteToggle(): void {
     const muted = this.callbacks.onToggleMute();
     this.btnMute.classList.toggle('is-muted', muted);
@@ -845,6 +1056,28 @@ export class HudController {
   public setLoadingProgress(status: string, percent: number): void {
     this.loadingText.textContent = status;
     this.loadingBar.style.width = `${Math.max(5, Math.min(100, percent))}%`;
+  }
+
+  public toggleProfiler(): boolean {
+    this.profilerVisible = !this.profilerVisible;
+    this.profilerEl.classList.toggle('is-hidden', !this.profilerVisible);
+    return this.profilerVisible;
+  }
+
+  public updateProfiler(
+    fps: number,
+    frameMs: number,
+    physMs: number,
+    drawCalls: number,
+    triangles: number
+  ): void {
+    if (!this.profilerVisible) return;
+    const trisK = (triangles / 1000).toFixed(1);
+    this.profilerEl.textContent = `${Math.round(fps)} FPS | ${frameMs.toFixed(1)} ms | Phys ${physMs.toFixed(2)} ms | ${drawCalls} DC | ${trisK}k Tris`;
+  }
+
+  public showMobileStartPrompt(): void {
+    this.startActionsEl.classList.add('is-visible');
   }
 
   public hideLoading(): void {

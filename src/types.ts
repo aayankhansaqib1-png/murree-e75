@@ -60,6 +60,10 @@ export interface VehicleTelemetry {
   steeringAngle: number;
   distanceKm: number;
   isRecovering?: boolean;
+  /** Subtle barrier impact camera jolt (0..1, decays cleanly over 0.18 s) */
+  impactJolt?: number;
+  /** Punchy gear-change camera jolt (0..1, decays cleanly over 0.14 s) */
+  shiftJolt?: number;
 }
 
 export interface PhysicsTuningParams {
@@ -71,6 +75,9 @@ export interface PhysicsTuningParams {
   brakeBias: number;
   enginePower: number;
   fogDensity: number;
+  motionBlurEnabled: boolean;
+  bloomEnabled: boolean;
+  renderScale: number;
 }
 
 export type CameraMode = 'chase' | 'cockpit' | 'bumper' | 'orbit';

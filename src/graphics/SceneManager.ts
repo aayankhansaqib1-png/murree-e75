@@ -3,7 +3,8 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { createStormyNightEnvironment } from './ProceduralEnv';
+import { createGoldenHourEnvironment, GOLDEN_SUN_DIR } from './ProceduralEnv';
+import { createRadialMotionBlurPass, RadialMotionBlurHandle } from './RadialMotionBlurPass';
 
 export interface StreetlampBulbEntry {
   position: THREE.Vector3;
@@ -17,30 +18,45 @@ export function detectMobileDevice(): boolean {
   return coarse || narrow;
 }
 
+/**
+ * Crisp Native-MSAA Direct Renderer & Optional Post-FX Pipeline (Locked 60 FPS Desktop & Mobile):
+ *  - Renders directly via `renderer.render(scene, camera)` by default with native WebGL MSAA (`antialias: true`),
+ *    `ACESFilmicToneMapping` (`exposure: 1.08`), and crisp pixel ratio (`1.5x` desktop / `1.25x` mobile)
+ *  - ZERO live rearview mirror render targets or secondary camera render passes!
+ *  - Desktop: ONE tight car-tracking 1024x1024 sun shadow (`+-12 m`, `near: 1`, `far: 55`);
+ *    Mobile: shadow maps disabled in favor of a zero-cost grounded contact-shadow plane under the R34
+ *  - Tightened `camera.far` (`700 m` desktop / `450 m` mobile) blending smoothly into warm golden-hour FogExp2
+ */
 export class SceneManager {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly fog: THREE.FogExp2;
-  public readonly renderTarget: THREE.WebGLRenderTarget;
-  public readonly composer: EffectComposer;
-  public readonly renderPass: RenderPass;
-  public readonly bloomPass: UnrealBloomPass;
   public readonly skyMesh: THREE.Mesh;
+  public readonly sunLight: THREE.DirectionalLight;
   public readonly isMobileHardware: boolean;
 
+  // Optional lazy-friendly post-FX (both OFF by default so native MSAA direct render runs at 60 FPS!)
+  private readonly renderTarget: THREE.WebGLRenderTarget;
+  private readonly composer: EffectComposer;
+  private readonly bloomPass: UnrealBloomPass;
+  private readonly motionBlur: RadialMotionBlurHandle;
+
+  private bloomEnabled = false;
+  private motionBlurEnabled = false;
+  private renderScaleCap: number;
+
   private readonly updateSkyFn: (dt: number) => void;
-  private readonly lampPool: THREE.PointLight[] = [];
-  private lampBulbs: StreetlampBulbEntry[] = [];
-  private baseFogDensity = 0.0032;
-  private weatherFogMultiplier = 1.0;
+  private baseFogDensity = 0.0014;
+  private hazeMultiplier = 1.0;
 
   constructor(container: HTMLElement) {
     this.isMobileHardware = detectMobileDevice();
+    this.renderScaleCap = this.isMobileHardware ? 1.25 : 1.5;
 
     this.renderer = new THREE.WebGLRenderer({
       powerPreference: 'high-performance',
-      antialias: this.isMobileHardware,
+      antialias: true,
       stencil: false,
       depth: true,
     });
@@ -48,159 +64,135 @@ export class SceneManager {
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    // Clean, glare-free midnight exposure
-    this.renderer.toneMappingExposure = 0.95;
+    this.renderer.toneMappingExposure = 1.08;
+    // Desktop: clean tight real-time car shadow; Mobile: disabled (grounded contact-shadow plane used instead)
     this.renderer.shadowMap.enabled = !this.isMobileHardware;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    // Crisp midnight-indigo valley fog (#122238) at lighter 0.0032 density for clear scenic silhouettes
-    this.fog = new THREE.FogExp2(0x122238, this.baseFogDensity);
+    this.fog = new THREE.FogExp2(0x9e7b8f, this.baseFogDensity);
     this.scene.fog = this.fog;
-    this.scene.background = new THREE.Color(0x0b1526);
+    this.scene.background = new THREE.Color(0x9e7b8f);
 
-    // Tight 550 m far plane for locked 60 FPS forward chunk rendering (sky & valley lights project safely inside)
     this.camera = new THREE.PerspectiveCamera(
-      70,
+      68,
       window.innerWidth / window.innerHeight,
-      0.22,
-      550
+      0.05,
+      this.isMobileHardware ? 450 : 700
     );
 
-    const { envMap, skyMesh, updateSky } = createStormyNightEnvironment(this.renderer);
+    // One-time PMREM environment map generated at startup from our procedural sunset sky dome
+    const { envMap, skyMesh, updateSky } = createGoldenHourEnvironment(this.renderer);
     this.scene.environment = envMap;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.78;
     this.skyMesh = skyMesh;
+    this.skyMesh.castShadow = false;
+    this.skyMesh.receiveShadow = false;
     this.updateSkyFn = updateSky;
     this.scene.add(this.skyMesh);
 
-    // Clean, soft midnight mountain illumination (zero harsh glare washout)
-    const hemi = new THREE.HemisphereLight(0x5276ab, 0x101c2c, 0.58);
+    const hemi = new THREE.HemisphereLight(0x9ba8d8, 0x4a3b47, 0.95);
     this.scene.add(hemi);
 
-    const moonLight = new THREE.DirectionalLight(0x88b0e2, 0.48);
-    moonLight.position.set(160, 260, 280);
-    this.scene.add(moonLight);
+    // ONE warm low-angle sunset DirectionalLight with tight +-12 m shadow frustum (desktop only)
+    this.sunLight = new THREE.DirectionalLight(0xffd2a6, 2.4);
+    this.sunLight.position.copy(GOLDEN_SUN_DIR).multiplyScalar(28);
+    this.sunLight.castShadow = !this.isMobileHardware;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.camera.near = 1;
+    this.sunLight.shadow.camera.far = 55;
+    const shadowHalf = 12;
+    this.sunLight.shadow.camera.left = -shadowHalf;
+    this.sunLight.shadow.camera.right = shadowHalf;
+    this.sunLight.shadow.camera.top = shadowHalf;
+    this.sunLight.shadow.camera.bottom = -shadowHalf;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
-    for (let i = 0; i < 4; i++) {
-      const pl = new THREE.PointLight(0xffb45e, 0, 48, 1.7);
-      pl.castShadow = false;
-      pl.position.set(0, -500, 0);
-      this.scene.add(pl);
-      this.lampPool.push(pl);
-    }
-
-    // 4x MSAA WebGL2 RenderTarget on desktop; fast 2x MSAA + 1.25 DPR cap on mobile
+    // Optional EffectComposer (bypassed completely by default until user enables Bloom or Motion Blur in T settings)
     this.renderTarget = new THREE.WebGLRenderTarget(
-      window.innerWidth,
-      window.innerHeight,
+      Math.max(1, Math.floor(window.innerWidth * pr)),
+      Math.max(1, Math.floor(window.innerHeight * pr)),
       {
-        samples: this.isMobileHardware ? 2 : 4,
+        samples: this.isMobileHardware ? 0 : 2,
         type: THREE.HalfFloatType,
       }
     );
 
     this.composer = new EffectComposer(this.renderer, this.renderTarget);
-    this.renderPass = new RenderPass(this.scene, this.camera);
-    this.composer.addPass(this.renderPass);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
 
-    // Kill blinding glare: selective bloom only on true emissives (threshold 1.05, strength 0.24, radius 0.30)
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.floor(window.innerWidth * pr), Math.floor(window.innerHeight * pr)),
-      0.24,
-      0.30,
-      1.05
+      new THREE.Vector2(
+        Math.max(1, Math.floor(window.innerWidth * pr * 0.5)),
+        Math.max(1, Math.floor(window.innerHeight * pr * 0.5))
+      ),
+      0.18,
+      0.25,
+      1.15
     );
+    this.bloomPass.enabled = false;
     this.composer.addPass(this.bloomPass);
 
-    const outputPass = new OutputPass();
-    this.composer.addPass(outputPass);
+    this.motionBlur = createRadialMotionBlurPass();
+    this.motionBlur.setEnabled(false);
+    this.composer.addPass(this.motionBlur.pass);
+    this.composer.addPass(new OutputPass());
 
     this.composer.setPixelRatio(pr);
     this.composer.setSize(window.innerWidth, window.innerHeight);
   }
 
   private computePixelRatio(): number {
-    return Math.min(window.devicePixelRatio, this.isMobileHardware ? 1.25 : 1.75);
+    return Math.min(window.devicePixelRatio, this.renderScaleCap);
   }
 
   public getMaxAnisotropy(): number {
     return Math.min(this.isMobileHardware ? 4 : 8, this.renderer.capabilities.getMaxAnisotropy());
   }
 
-  public setStreetlampBulbs(bulbs: StreetlampBulbEntry[]): void {
-    this.lampBulbs = bulbs;
+  public setRenderScale(scale: number): void {
+    const clamped = THREE.MathUtils.clamp(scale, 0.75, 1.5);
+    if (Math.abs(this.renderScaleCap - clamped) < 0.01) return;
+    this.renderScaleCap = clamped;
+    this.onResize(window.innerWidth, window.innerHeight);
+  }
+
+  public setBloomEnabled(enabled: boolean): void {
+    this.bloomEnabled = enabled;
+    this.bloomPass.enabled = enabled;
+  }
+
+  public setMotionBlurEnabled(enabled: boolean): void {
+    this.motionBlurEnabled = enabled;
+    this.motionBlur.setEnabled(enabled);
   }
 
   public setBaseFogDensity(density: number): void {
     this.baseFogDensity = density;
-    this.fog.density = this.baseFogDensity * this.weatherFogMultiplier;
+    this.fog.density = this.baseFogDensity * this.hazeMultiplier;
   }
 
-  public setWeatherMode(heavyMistAndRain: boolean): void {
-    this.weatherFogMultiplier = heavyMistAndRain ? 1.0 : 0.48;
-    this.fog.density = this.baseFogDensity * this.weatherFogMultiplier;
+  public setWeatherMode(goldenHaze: boolean): void {
+    this.hazeMultiplier = goldenHaze ? 1.0 : 0.62;
+    this.fog.density = this.baseFogDensity * this.hazeMultiplier;
   }
 
-  public updateDynamicStreetlamps(
-    carPos: THREE.Vector3,
-    carForward: THREE.Vector3,
-    minVisibleChunk = 0,
-    maxVisibleChunk = 999
-  ): void {
-    if (this.lampBulbs.length === 0) return;
+  public updateMotionBlur(speedKmh: number, isCockpit: boolean): void {
+    if (!this.motionBlurEnabled) return;
+    this.motionBlur.update(speedKmh, isCockpit);
+  }
 
-    let best0 = -1, best1 = -1, best2 = -1, best3 = -1;
-    let s0 = 1e12, s1 = 1e12, s2 = 1e12, s3 = 1e12;
-
-    for (let i = 0; i < this.lampBulbs.length; i++) {
-      const entry = this.lampBulbs[i];
-      if (entry.chunkIndex < minVisibleChunk || entry.chunkIndex > maxVisibleChunk) continue;
-
-      const b = entry.position;
-      const dx = b.x - carPos.x;
-      const dy = b.y - carPos.y;
-      const dz = b.z - carPos.z;
-      const distSq = dx * dx + dy * dy + dz * dz;
-      if (distSq > 165 * 165) continue;
-
-      const along = dx * carForward.x + dy * carForward.y + dz * carForward.z;
-      if (along < -20) continue;
-
-      const score = along >= 0 ? distSq * 0.55 : distSq * 1.9;
-
-      if (score < s0) {
-        s3 = s2; best3 = best2;
-        s2 = s1; best2 = best1;
-        s1 = s0; best1 = best0;
-        s0 = score; best0 = i;
-      } else if (score < s1) {
-        s3 = s2; best3 = best2;
-        s2 = s1; best2 = best1;
-        s1 = score; best1 = i;
-      } else if (score < s2) {
-        s3 = s2; best3 = best2;
-        s2 = score; best2 = i;
-      } else if (score < s3) {
-        s3 = score; best3 = i;
-      }
-    }
-
-    const indices = [best0, best1, best2, best3];
-    for (let k = 0; k < 4; k++) {
-      const light = this.lampPool[k];
-      const idx = indices[k];
-      if (idx < 0) {
-        light.intensity = 0;
-        continue;
-      }
-      const bulb = this.lampBulbs[idx].position;
-      light.position.copy(bulb);
-      const dist = bulb.distanceTo(carPos);
-      const fade = 1.0 - THREE.MathUtils.smoothstep(dist, 85, 160);
-      light.intensity = 32.0 * fade;
-    }
+  /** Locks tight +-12 m, near: 1, far: 55 desktop sun shadow frustum strictly around the R34 */
+  public updateSunShadowTarget(carPos: THREE.Vector3): void {
+    if (this.isMobileHardware) return;
+    this.sunLight.target.position.copy(carPos);
+    this.sunLight.position
+      .copy(carPos)
+      .addScaledVector(GOLDEN_SUN_DIR, 28);
   }
 
   public onResize(width: number, height: number): void {
@@ -211,12 +203,21 @@ export class SceneManager {
     this.renderer.setSize(width, height);
     this.composer.setPixelRatio(pr);
     this.composer.setSize(width, height);
-    this.bloomPass.resolution.set(Math.floor(width * pr), Math.floor(height * pr));
+    this.bloomPass.resolution.set(
+      Math.max(1, Math.floor(width * pr * 0.5)),
+      Math.max(1, Math.floor(height * pr * 0.5))
+    );
   }
 
   public render(dt = 0.016): void {
     this.updateSkyFn(dt);
     this.skyMesh.position.copy(this.camera.position);
-    this.composer.render();
+
+    // Direct native MSAA rendering by default (bypasses EffectComposer completely for razor-sharp edges & 60 FPS!)
+    if (!this.bloomEnabled && (!this.motionBlurEnabled || !this.motionBlur.isActive())) {
+      this.renderer.render(this.scene, this.camera);
+    } else {
+      this.composer.render();
+    }
   }
 }

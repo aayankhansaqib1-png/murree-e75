@@ -8,25 +8,39 @@ export interface ActiveChunkWindow {
   maxVisibleChunk: number;
 }
 
+interface SpatialChunkEntry {
+  obj: THREE.Object3D;
+  chunkIndex: number;
+  boundingSphere: THREE.Sphere;
+}
+
 /**
- * Forward-Only 250m Chunk Streaming & Culling Controller:
- *  - Uses exact 4 m road centerline `splinePoints` to find the car's current `chunkIndex` in O(1) amortized time
- *  - Determines active driving direction (uphill vs downhill) from car heading vs road tangent
- *  - Sets `visible = false` on ALL RoadChunk_* meshes, per-chunk instanced prop groups, and landmarks
- *    more than 1 chunk BEHIND the car OR more than 3 chunks AHEAD of the car!
+ * True Forward-Only View-Cone & Spatial Frustum Culling Controller (Zero Per-Frame GC):
+ *  - Precomputes exact world bounding spheres (`center`, `radius`) for every road chunk, guardrail chunk,
+ *    terrain chunk, prop chunk (`InstancedMesh` pools), overpass, gantry, and starting bay.
+ *  - Every frame, hides any chunk (`visible = false`) if:
+ *      1. Behind the camera: `toChunk.dot(camForward) < -sphere.radius - 12`, OR
+ *      2. Farther than active draw distance: `dist > (isMobile ? 280 : 420) + sphere.radius`, OR
+ *      3. Outside Three.js camera view frustum: `!frustum.intersectsSphere(sphere)`
+ *    so geometry behind or outside view is NEVER submitted to the GPU!
  */
 export class ChunkStreamer {
   private readonly splinePoints: [number, number, number][];
   private readonly chunkSize: number;
   private readonly chunkCount: number;
-  private readonly chunkBuckets: THREE.Object3D[][];
+  private readonly entries: SpatialChunkEntry[] = [];
 
   private lastSplineIdx = 0;
-  private lastChunk = -1;
-  private lastDir: SpawnDirection | null = null;
   private activeWindow: ActiveChunkWindow;
 
+  // Zero-GC scratch objects
   private readonly roadTangent = new THREE.Vector3();
+  private readonly camPos = new THREE.Vector3();
+  private readonly camForward = new THREE.Vector3();
+  private readonly toChunk = new THREE.Vector3();
+  private readonly projScreenMatrix = new THREE.Matrix4();
+  private readonly frustum = new THREE.Frustum();
+  private readonly tmpBox = new THREE.Box3();
 
   constructor(
     splinePoints: [number, number, number][],
@@ -36,7 +50,6 @@ export class ChunkStreamer {
     this.splinePoints = splinePoints;
     this.chunkSize = Math.max(1, chunkSize);
     this.chunkCount = Math.max(1, chunkCount);
-    this.chunkBuckets = Array.from({ length: this.chunkCount }, () => []);
     this.activeWindow = {
       currentChunk: 0,
       direction: 'uphill',
@@ -47,46 +60,48 @@ export class ChunkStreamer {
 
   public registerChunkObject(chunkIndex: number, obj: THREE.Object3D): void {
     const idx = Math.max(0, Math.min(this.chunkCount - 1, chunkIndex));
-    this.chunkBuckets[idx].push(obj);
+    obj.updateWorldMatrix(true, true);
+    this.tmpBox.setFromObject(obj);
+    const sphere = new THREE.Sphere();
+    if (!this.tmpBox.isEmpty()) {
+      this.tmpBox.getBoundingSphere(sphere);
+    } else {
+      // Fallback sphere anchored at spline chunk midpoint
+      const midStation = Math.min(
+        this.splinePoints.length - 1,
+        Math.max(0, Math.floor(((idx + 0.5) * this.chunkSize) / 4.0))
+      );
+      const p = this.splinePoints[midStation] ?? [0, 0, 0];
+      sphere.set(new THREE.Vector3(p[0], p[1], p[2]), this.chunkSize * 0.65);
+    }
+
+    this.entries.push({
+      obj,
+      chunkIndex: idx,
+      boundingSphere: sphere,
+    });
   }
 
   public forceFullRescan(): void {
-    this.lastChunk = -1;
-    this.lastDir = null;
+    this.lastSplineIdx = 0;
   }
 
   public update(
+    camera: THREE.PerspectiveCamera,
     carPos: THREE.Vector3,
     carForward: THREE.Vector3,
-    fallbackDirection: SpawnDirection
+    fallbackDirection: SpawnDirection,
+    isMobile: boolean
   ): ActiveChunkWindow {
     const n = this.splinePoints.length;
-    if (n === 0) return this.activeWindow;
+    if (n > 0) {
+      let bestIdx = this.lastSplineIdx;
+      let bestDistSq = Infinity;
+      const localRadius = 55;
+      const lo = Math.max(0, this.lastSplineIdx - localRadius);
+      const hi = Math.min(n - 1, this.lastSplineIdx + localRadius);
 
-    // 1. Fast local window search around lastSplineIdx; fallback to full scan if car jumped/teleported
-    let bestIdx = this.lastSplineIdx;
-    let bestDistSq = Infinity;
-
-    const localRadius = 55;
-    const lo = Math.max(0, this.lastSplineIdx - localRadius);
-    const hi = Math.min(n - 1, this.lastSplineIdx + localRadius);
-
-    for (let i = lo; i <= hi; i++) {
-      const p = this.splinePoints[i];
-      const dx = p[0] - carPos.x;
-      const dy = p[1] - carPos.y;
-      const dz = p[2] - carPos.z;
-      const dSq = dx * dx + dy * dy + dz * dz;
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
-        bestIdx = i;
-      }
-    }
-
-    // If car teleported (Uphill/Downhill toggle, Reset, or off-road recovery), do a full scan
-    if (bestDistSq > 45 * 45) {
-      bestDistSq = Infinity;
-      for (let i = 0; i < n; i++) {
+      for (let i = lo; i <= hi; i++) {
         const p = this.splinePoints[i];
         const dx = p[0] - carPos.x;
         const dy = p[1] - carPos.y;
@@ -97,64 +112,88 @@ export class ChunkStreamer {
           bestIdx = i;
         }
       }
-    }
 
-    this.lastSplineIdx = bestIdx;
-
-    // Exact road distance: stations are resampled every 4.0 meters
-    const sMeters = bestIdx * 4.0;
-    const currentChunk = Math.max(
-      0,
-      Math.min(this.chunkCount - 1, Math.floor(sMeters / this.chunkSize))
-    );
-
-    // 2. Determine driving direction (uphill vs downhill) from carForward . roadTangent
-    const iPrev = Math.max(0, bestIdx - 1);
-    const iNext = Math.min(n - 1, bestIdx + 1);
-    const pPrev = this.splinePoints[iPrev];
-    const pNext = this.splinePoints[iNext];
-    this.roadTangent.set(pNext[0] - pPrev[0], pNext[1] - pPrev[1], pNext[2] - pPrev[2]).normalize();
-
-    const headingDot = carForward.dot(this.roadTangent);
-    let direction: SpawnDirection;
-    if (headingDot > 0.15) {
-      direction = 'uphill';
-    } else if (headingDot < -0.15) {
-      direction = 'downhill';
-    } else {
-      direction = this.lastDir ?? fallbackDirection;
-    }
-
-    // 3. Apply visibility ONLY when chunkIndex or direction changes
-    if (currentChunk !== this.lastChunk || direction !== this.lastDir) {
-      this.lastChunk = currentChunk;
-      this.lastDir = direction;
-
-      const minVisible =
-        direction === 'uphill'
-          ? Math.max(0, currentChunk - 1)
-          : Math.max(0, currentChunk - 3);
-      const maxVisible =
-        direction === 'uphill'
-          ? Math.min(this.chunkCount - 1, currentChunk + 3)
-          : Math.min(this.chunkCount - 1, currentChunk + 1);
-
-      for (let c = 0; c < this.chunkCount; c++) {
-        const vis = c >= minVisible && c <= maxVisible;
-        const bucket = this.chunkBuckets[c];
-        for (let k = 0; k < bucket.length; k++) {
-          bucket[k].visible = vis;
+      if (bestDistSq > 45 * 45) {
+        bestDistSq = Infinity;
+        for (let i = 0; i < n; i++) {
+          const p = this.splinePoints[i];
+          const dx = p[0] - carPos.x;
+          const dy = p[1] - carPos.y;
+          const dz = p[2] - carPos.z;
+          const dSq = dx * dx + dy * dy + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = i;
+          }
         }
       }
 
-      this.activeWindow = {
-        currentChunk,
-        direction,
-        minVisibleChunk: minVisible,
-        maxVisibleChunk: maxVisible,
-      };
+      this.lastSplineIdx = bestIdx;
+      const sMeters = bestIdx * 4.0;
+      const currentChunk = Math.max(
+        0,
+        Math.min(this.chunkCount - 1, Math.floor(sMeters / this.chunkSize))
+      );
+
+      const pPrev = this.splinePoints[Math.max(0, bestIdx - 1)];
+      const pNext = this.splinePoints[Math.min(n - 1, bestIdx + 1)];
+      this.roadTangent
+        .set(pNext[0] - pPrev[0], pNext[1] - pPrev[1], pNext[2] - pPrev[2])
+        .normalize();
+
+      const headingDot = carForward.dot(this.roadTangent);
+      const direction: SpawnDirection =
+        headingDot > 0.15 ? 'uphill' : headingDot < -0.15 ? 'downhill' : fallbackDirection;
+
+      this.activeWindow.currentChunk = currentChunk;
+      this.activeWindow.direction = direction;
     }
 
+    // Strict Per-Frame Forward View-Cone + Draw-Distance + Frustum Culling!
+    camera.updateMatrixWorld();
+    camera.getWorldPosition(this.camPos);
+    camera.getWorldDirection(this.camForward);
+    this.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
+
+    const maxDrawDist = isMobile ? 280 : 420;
+    let minVis = this.chunkCount - 1;
+    let maxVis = 0;
+
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      const sphere = entry.boundingSphere;
+      const r = sphere.radius;
+
+      this.toChunk.subVectors(sphere.center, this.camPos);
+      const forwardDot = this.toChunk.dot(this.camForward);
+
+      // 1. Behind camera check
+      if (forwardDot < -r - 12.0) {
+        entry.obj.visible = false;
+        continue;
+      }
+
+      // 2. Active draw-distance check
+      const dist = this.toChunk.length();
+      if (dist > maxDrawDist + r) {
+        entry.obj.visible = false;
+        continue;
+      }
+
+      // 3. Three.js View-Frustum intersection check
+      if (!this.frustum.intersectsSphere(sphere)) {
+        entry.obj.visible = false;
+        continue;
+      }
+
+      entry.obj.visible = true;
+      if (entry.chunkIndex < minVis) minVis = entry.chunkIndex;
+      if (entry.chunkIndex > maxVis) maxVis = entry.chunkIndex;
+    }
+
+    this.activeWindow.minVisibleChunk = Math.min(minVis, maxVis);
+    this.activeWindow.maxVisibleChunk = Math.max(minVis, maxVis);
     return this.activeWindow;
   }
 }

@@ -12,30 +12,38 @@ import {
 const FIXED_DT = 1 / 120;
 const SUSPENSION_REST = 0.21;
 
-// Real-world Mazda RX-7 FD3S (Series 8, 1999-2002) specifications
-const RX7_MASS_KG = 1280;
-const RX7_WHEELBASE = 2.425;
-const RX7_TRACK_HALF = 0.77; // 1.54 m widebody track width
-const RX7_WHEEL_RADIUS = 0.315;
-const IDLE_RPM = 950;
-const MAX_RPM = 8500;
+// Authentic Nissan Skyline GT-R R34 V-Spec II + Stage 1 RB26DETT (480 HP / 530 Nm)
+const R34_MASS_KG = 1560;
+const R34_WHEELBASE = 2.665;
+const R34_TRACK_HALF = 0.77; // 1.54 m track width
+const R34_WHEEL_RADIUS = 0.325;
+const IDLE_RPM = 900;
+const MAX_RPM = 8200;
 
-// Authentic 5-speed close-ratio Mazda RX-7 FD3S gearbox + 4.100 final drive
+// Speed-sensitive steering lock: 34 deg at low speed -> 7.5 deg at 240 km/h
+const MAX_STEER_LOW_RAD = (34 * Math.PI) / 180;
+const MAX_STEER_HIGH_RAD = (7.5 * Math.PI) / 180;
+
+// Real aerodynamic drag (Cd ~0.34, frontal area 2.04 m^2, air density 1.225 -> ~0.425 N/(m/s)^2)
+const AERO_DRAG_COEFF = 0.5 * 1.225 * 0.34 * 2.04;
+
+// Authentic Getrag 233 6-speed close-ratio gearbox + 3.545 final drive
 const GEAR_RATIOS: Record<number, number> = {
-  [-1]: -3.200,
+  [-1]: -3.303,
   [0]: 0.0,
-  [1]: 3.483,
-  [2]: 2.015,
-  [3]: 1.391,
-  [4]: 1.000,
-  [5]: 0.719,
+  [1]: 3.827,
+  [2]: 2.360,
+  [3]: 1.685,
+  [4]: 1.312,
+  [5]: 1.000,
+  [6]: 0.793,
 };
-const FINAL_DRIVE = 4.100;
+const FINAL_DRIVE = 3.545;
 
 // Rapier Collision Groups (high 16 bits = membership, low 16 bits = filter)
 const MASK_ROAD = 0x0001;    // Group 1: Drivable asphalt surface
 const MASK_WALLS = 0x0002;   // Group 2: Outer guardrails, center divider & rear starting bay wall
-const MASK_CHASSIS = 0x0004; // Group 3: RX-7 chassis rigid-body shell
+const MASK_CHASSIS = 0x0004; // Group 3: R34 chassis rigid-body shell
 
 const GROUPS_ROAD = (MASK_ROAD << 16) | 0xffff;
 const GROUPS_WALLS = (MASK_WALLS << 16) | 0xffff;
@@ -45,7 +53,7 @@ const WHEEL_RAYCAST_GROUPS = (MASK_CHASSIS << 16) | MASK_ROAD;
 
 /**
  * Programmatically builds continuous 3.5 m tall, 0.6 m thick barrier wall trimeshes
- * along the left shoulder (u = -8.5 m), right shoulder (u = +8.5 m), and center divider (u = 0 m)
+ * along left shoulder (-8.5 m), right shoulder (+8.5 m), and center divider (0 m)
  * directly from `splinePoints` in `e75_placements.json`.
  */
 function buildSplineWallColliderTrimesh(
@@ -57,17 +65,16 @@ function buildSplineWallColliderTrimesh(
   }
 
   const wallOffsets = [
-    { u: -8.5, halfThick: 0.30 }, // Left shoulder outer wall (0.6 m thick)
-    { u: 8.5, halfThick: 0.30 },  // Right shoulder outer wall (0.6 m thick)
-    { u: 0.0, halfThick: 0.30 },  // Center Jersey barrier wall (0.6 m thick)
+    { u: -8.5, halfThick: 0.30 },
+    { u: 8.5, halfThick: 0.30 },
+    { u: 0.0, halfThick: 0.30 },
   ];
-  const yBot = -0.5;
-  const yTop = 3.0; // Total 3.5 m tall
+  const yBot = -0.6;
+  const yTop = 3.0;
 
   const verts: number[] = [];
   const idxs: number[] = [];
 
-  // Precompute horizontal right vectors per station (+Z fwd x +Y up => right = (-fwd.z, 0, fwd.x))
   const rightX = new Float32Array(n);
   const rightZ = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -76,7 +83,6 @@ function buildSplineWallColliderTrimesh(
     const fx = p1[0] - p0[0];
     const fz = p1[2] - p0[2];
     const len = Math.max(1e-5, Math.hypot(fx, fz));
-    // In Y-up right-handed space, vector to the driver's RIGHT of +fwd is (-fz, 0, fx)
     rightX[i] = -fz / len;
     rightZ[i] = fx / len;
   }
@@ -90,7 +96,6 @@ function buildSplineWallColliderTrimesh(
       const uIn = wall.u - wall.halfThick;
       const uOut = wall.u + wall.halfThick;
 
-      // 4 verts per station: inner-bottom, inner-top, outer-top, outer-bottom
       verts.push(p[0] + rx * uIn, p[1] + yBot, p[2] + rz * uIn);
       verts.push(p[0] + rx * uIn, p[1] + yTop, p[2] + rz * uIn);
       verts.push(p[0] + rx * uOut, p[1] + yTop, p[2] + rz * uOut);
@@ -100,12 +105,8 @@ function buildSplineWallColliderTrimesh(
     for (let i = 0; i < n - 1; i++) {
       const r0 = baseVertex + i * 4;
       const r1 = baseVertex + (i + 1) * 4;
-
-      // Inner face (0 -> 1)
       idxs.push(r0 + 0, r0 + 1, r1 + 1, r0 + 0, r1 + 1, r1 + 0);
-      // Top cap (1 -> 2)
       idxs.push(r0 + 1, r0 + 2, r1 + 2, r0 + 1, r1 + 2, r1 + 1);
-      // Outer face (2 -> 3)
       idxs.push(r0 + 2, r0 + 3, r1 + 3, r0 + 2, r1 + 3, r1 + 2);
     }
   }
@@ -123,14 +124,17 @@ export class VehiclePhysics {
 
   private accumulator = 0;
 
-  // 13B-REW Sequential Twin-Turbo Powertrain
+  // Stage 1 RB26DETT 6-Speed Getrag 233 + ATTESA E-TS PRO Dynamic AWD
   private gear = 1;
   private isManualGear = false;
   private shiftTimer = 0;
   private shiftCooldown = 0;
+  private revMatchTimer = 0;
+  private revMatchTargetRpm = IDLE_RPM;
   private rpm = IDLE_RPM;
-  private boostBar = -0.25;
+  private boostBar = -0.30;
   private revLimiterCut = false;
+  private attesaFrontSplit = 0.15; // 15% front / 85% rear default -> dynamically up to 45% front / 55% rear!
 
   private currentSteering = 0;
   private smoothedThrottle = 0;
@@ -139,11 +143,22 @@ export class VehiclePhysics {
   private rearDriftRelax = 1.0;
   private distanceMeters = 0;
   private flippedTimer = 0;
+  private taillightGlow = 1.2;
+  private impactJolt = 0;
+  private shiftJolt = 0;
+  private readonly wheelSpinAngles: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly wheelSpinsOut: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly wheelRadii: [number, number, number, number] = [
+    R34_WHEEL_RADIUS,
+    R34_WHEEL_RADIUS,
+    R34_WHEEL_RADIUS,
+    R34_WHEEL_RADIUS,
+  ];
 
   private tuning: PhysicsTuningParams;
   private readonly splineSamples: [number, number, number, number, number, number][];
 
-  // Zero-GC scratch vectors
+  // Zero-GC pre-allocated scratch vectors & quaternions
   private readonly prevPos = new THREE.Vector3();
   private readonly currPos = new THREE.Vector3();
   private readonly prevQuat = new THREE.Quaternion();
@@ -151,6 +166,11 @@ export class VehiclePhysics {
   private readonly chassisVel = new THREE.Vector3();
   private readonly chassisAngVel = new THREE.Vector3();
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
+  private readonly scratchFwd = new THREE.Vector3();
+  private readonly scratchUp = new THREE.Vector3();
+  private readonly scratchRight = new THREE.Vector3();
+  private readonly scratchRestoreAxis = new THREE.Vector3();
+  private readonly preStepVel = new THREE.Vector3();
 
   private readonly rearLeftContact = new THREE.Vector3();
   private readonly rearRightContact = new THREE.Vector3();
@@ -166,13 +186,15 @@ export class VehiclePhysics {
     throttle: 0,
     brake: 0,
     handbrake: 0,
-    boostBar: -0.25,
+    boostBar: -0.30,
     gradePercent: 0,
     lateralSlip: 0,
     rearSlip: 0,
     wheelContactCount: 4,
     steeringAngle: 0,
     distanceKm: 0,
+    impactJolt: 0,
+    shiftJolt: 0,
   };
 
   private constructor(
@@ -217,14 +239,14 @@ export class VehiclePhysics {
       .setCollisionGroups(GROUPS_ROAD);
     this.world.createCollider(roadDesc, staticBody);
 
-    // 2. Collision Group 2 (0x0002): Programmatic 3.5 m tall, 0.6 m thick zero-friction barrier walls
+    // 2. Collision Group 2 (0x0002): Continuous 3.5 m tall, 0.6 m thick barrier walls (friction 0.15, restitution 0.05)
     const wallMesh = buildSplineWallColliderTrimesh(splinePoints);
     if (wallMesh.vertices.length > 0) {
       const wallDesc = RAPIER.ColliderDesc.trimesh(wallMesh.vertices, wallMesh.indices)
-        .setFriction(0.0)
+        .setFriction(0.15)
         .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
-        .setRestitution(0.04)
-        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Max)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
         .setCollisionGroups(GROUPS_WALLS);
       this.world.createCollider(wallDesc, staticBody);
     }
@@ -245,40 +267,70 @@ export class VehiclePhysics {
         startingBayCollider.center.z
       )
       .setRotation({ x: bayQuat.x, y: bayQuat.y, z: bayQuat.z, w: bayQuat.w })
-      .setFriction(0.0)
+      .setFriction(0.15)
       .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
-      .setRestitution(0.04)
+      .setRestitution(0.05)
+      .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
       .setCollisionGroups(GROUPS_WALLS);
     this.world.createCollider(bayDesc, staticBody);
 
-    // 4. Dynamic 1,280 kg VeilSide RX-7 FD3S Chassis (50/50 balance, -0.26 m lowered COM)
+    // 4. Dynamic 1,560 kg R34 GT-R V-Spec II Chassis:
+    //    Low linearDamping (0.02) & angularDamping (0.35) so acceleration & 285 km/h top speed are never choked!
     const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
       .setCanSleep(false)
-      .setLinearDamping(0.004)
-      .setAngularDamping(0.55)
+      .setLinearDamping(0.02)
+      .setAngularDamping(0.35)
       .setCcdEnabled(true);
 
     this.chassisBody = this.world.createRigidBody(bodyDesc);
 
-    const chassisColliderDesc = RAPIER.ColliderDesc.roundCuboid(0.82, 0.24, 2.04, 0.10)
-      .setTranslation(0, 0.54, 0.0)
-      .setMass(0)
-      .setFriction(0.0)
-      .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
-      .setRestitution(0.04)
-      .setCollisionGroups(GROUPS_CHASSIS);
-    this.world.createCollider(chassisColliderDesc, this.chassisBody);
+    // Smooth chamfered/rounded hull (roundRadius: 0.12) with generous underbody clearance so it NEVER drags over hills!
+    let chassisColliderDesc =
+      this.heroCar.bodyHullPoints.length >= 12
+        ? RAPIER.ColliderDesc.roundConvexHull(this.heroCar.bodyHullPoints, 0.12)
+        : null;
 
-    // 1,280 kg, exact 50/50 front-rear balance (z = 0.0), lowered COM (-0.26 m below mid-body)
+    if (chassisColliderDesc) {
+      chassisColliderDesc
+        .setMass(0)
+        .setFriction(0.18)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setCollisionGroups(GROUPS_CHASSIS);
+      this.world.createCollider(chassisColliderDesc, this.chassisBody);
+    } else {
+      const lowerSill = RAPIER.ColliderDesc.roundCuboid(0.84, 0.22, 2.04, 0.12)
+        .setTranslation(0, 0.62, 0.0)
+        .setMass(0)
+        .setFriction(0.18)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setCollisionGroups(GROUPS_CHASSIS);
+      this.world.createCollider(lowerSill, this.chassisBody);
+
+      const greenhouse = RAPIER.ColliderDesc.roundCuboid(0.64, 0.19, 0.92, 0.12)
+        .setTranslation(0, 1.02, -0.20)
+        .setMass(0)
+        .setFriction(0.18)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.05)
+        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setCollisionGroups(GROUPS_CHASSIS);
+      this.world.createCollider(greenhouse, this.chassisBody);
+    }
+
+    // 1,560 kg R34 V-Spec II, balanced sports inertia, lowered COM (-0.28 m below geometric mid-body -> y = 0.16 m)
     this.chassisBody.setAdditionalMassProperties(
-      RX7_MASS_KG,
-      { x: 0.0, y: 0.14, z: 0.0 },
-      { x: 2180, y: 2620, z: 1220 },
+      R34_MASS_KG,
+      { x: 0.0, y: 0.16, z: 0.06 },
+      { x: 2580, y: 3120, z: 1420 },
       { x: 0, y: 0, z: 0, w: 1 },
       true
     );
 
-    // 5. Raycast Suspension bound to exact RX-7 FD3S geometry (2.425 m WB, 1.54 m track, 0.315 m radius)
+    // 5. Raycast Suspension bound to exact R34 geometry (2.665 m WB, 1.54 m track, 0.325 m radius, >= 40,000 N max force)
     this.vehicle = this.world.createVehicleController(this.chassisBody);
     this.vehicle.indexUpAxis = 1;
     this.vehicle.setIndexForwardAxis = 2;
@@ -287,29 +339,32 @@ export class VehiclePhysics {
     const axleCs = { x: -1, y: 0, z: 0 };
 
     const canonicalWheels = [
-      { x: RX7_TRACK_HALF, z: RX7_WHEELBASE * 0.5 },   // FL (+X left, +Z front)
-      { x: -RX7_TRACK_HALF, z: RX7_WHEELBASE * 0.5 },  // FR (-X right, +Z front)
-      { x: RX7_TRACK_HALF, z: -RX7_WHEELBASE * 0.5 },  // RL (+X left, -Z rear)
-      { x: -RX7_TRACK_HALF, z: -RX7_WHEELBASE * 0.5 }, // RR (-X right, -Z rear)
+      { x: R34_TRACK_HALF, z: R34_WHEELBASE * 0.5 },
+      { x: -R34_TRACK_HALF, z: R34_WHEELBASE * 0.5 },
+      { x: R34_TRACK_HALF, z: -R34_WHEELBASE * 0.5 },
+      { x: -R34_TRACK_HALF, z: -R34_WHEELBASE * 0.5 },
     ];
 
     for (let i = 0; i < 4; i++) {
-      const visualOffset = this.heroCar.wheelRestOffsets[i];
-      const connY = visualOffset ? visualOffset.y + 0.165 : RX7_WHEEL_RADIUS + 0.165;
+      const corner = this.heroCar.wheelCorners[i];
+      const wheelRadius = this.heroCar.hasSeparateWheels ? corner.radius : R34_WHEEL_RADIUS;
+      this.wheelRadii[i] = wheelRadius;
+      const connY = corner.restOffset.y + SUSPENSION_REST * 0.80;
       const connectionPoint = {
-        x: this.heroCar.hasSeparateWheels ? visualOffset.x : canonicalWheels[i].x,
+        x: this.heroCar.hasSeparateWheels ? corner.restOffset.x : canonicalWheels[i].x,
         y: connY,
-        z: this.heroCar.hasSeparateWheels ? visualOffset.z : canonicalWheels[i].z,
+        z: this.heroCar.hasSeparateWheels ? corner.restOffset.z : canonicalWheels[i].z,
       };
       this.vehicle.addWheel(
         connectionPoint,
         directionCs,
         axleCs,
         SUSPENSION_REST,
-        RX7_WHEEL_RADIUS
+        wheelRadius
       );
       this.vehicle.setWheelMaxSuspensionTravel(i, 0.18);
-      this.vehicle.setWheelMaxSuspensionForce(i, 38000);
+      // >= 40,000 N per wheel so heavy compressions over E-75 crests never collapse suspension!
+      this.vehicle.setWheelMaxSuspensionForce(i, 52000);
     }
 
     this.applyTuning(this.tuning);
@@ -324,14 +379,14 @@ export class VehiclePhysics {
       this.vehicle.setWheelSuspensionCompression(i, params.dampingCompression);
       this.vehicle.setWheelSuspensionRelaxation(i, params.dampingRelaxation);
       this.vehicle.setWheelFrictionSlip(i, isFront ? params.frontGrip : params.rearGrip);
-      this.vehicle.setWheelSideFrictionStiffness(i, isFront ? 1.65 : 1.54);
+      this.vehicle.setWheelSideFrictionStiffness(i, isFront ? 1.85 : 1.72);
     }
   }
 
   public resetToSpawn(
     spawn: SpawnPoint,
     resetDistance = true,
-    dropHeight = 0.03,
+    dropHeight = 0.04,
     settleOnRoad = true
   ): void {
     const euler = new THREE.Euler(-(spawn.pitch || 0), spawn.yaw, 0, 'YXZ');
@@ -355,15 +410,24 @@ export class VehiclePhysics {
     this.isManualGear = false;
     this.shiftTimer = 0;
     this.shiftCooldown = 0;
+    this.revMatchTimer = 0;
+    this.revMatchTargetRpm = IDLE_RPM;
     this.revLimiterCut = false;
     this.rpm = IDLE_RPM;
-    this.boostBar = -0.25;
+    this.boostBar = -0.30;
+    this.attesaFrontSplit = 0.15;
     this.currentSteering = 0;
     this.smoothedThrottle = 0;
     this.smoothedBrake = 0;
     this.smoothedHandbrake = 0;
     this.rearDriftRelax = 1.0;
     this.flippedTimer = 0;
+    this.impactJolt = 0;
+    this.shiftJolt = 0;
+    this.wheelSpinAngles[0] = 0;
+    this.wheelSpinAngles[1] = 0;
+    this.wheelSpinAngles[2] = 0;
+    this.wheelSpinAngles[3] = 0;
     if (resetDistance) {
       this.distanceMeters = 0;
     }
@@ -449,55 +513,66 @@ export class VehiclePhysics {
 
   public shiftUp(): void {
     this.isManualGear = true;
-    if (this.gear < 5 && this.shiftCooldown <= 0) {
+    if (this.gear < 6 && this.shiftCooldown <= 0) {
       this.gear = this.gear === -1 ? 1 : this.gear + 1;
-      this.shiftTimer = 0.085;
+      this.shiftTimer = 0.075;
       this.shiftCooldown = 0.16;
+      this.shiftJolt = 0.85;
     }
+  }
+
+  private triggerDownshiftRevMatch(newGear: number, speedFwdMs: number): void {
+    const newRatio = Math.abs(GEAR_RATIOS[newGear] ?? 3.827);
+    const wheelOmega = Math.abs(speedFwdMs) / R34_WHEEL_RADIUS;
+    const projectedRpm = (wheelOmega * newRatio * FINAL_DRIVE * 60) / (2 * Math.PI);
+    this.revMatchTimer = 0.17;
+    this.revMatchTargetRpm = THREE.MathUtils.clamp(
+      Math.max(projectedRpm + 650, this.rpm + 900),
+      IDLE_RPM + 1200,
+      MAX_RPM - 140
+    );
+    this.shiftJolt = 0.65;
   }
 
   public shiftDown(): void {
     this.isManualGear = true;
     if (this.gear > -1 && this.shiftCooldown <= 0) {
+      const currSpeed = this.vehicle.currentVehicleSpeed();
       if (this.gear === 1) {
-        if (Math.abs(this.vehicle.currentVehicleSpeed()) < 3.0) {
+        if (Math.abs(currSpeed) < 3.0) {
           this.gear = -1;
         }
       } else if (this.gear > 1) {
         this.gear -= 1;
+        this.triggerDownshiftRevMatch(this.gear, currSpeed);
       }
-      this.shiftTimer = 0.08;
+      this.shiftTimer = 0.07;
       this.shiftCooldown = 0.16;
     }
   }
 
   private computeMaxSteerAngle(speedKmh: number): number {
-    if (speedKmh <= 120) {
-      return THREE.MathUtils.lerp(0.50, 0.215, speedKmh / 120);
-    }
-    const t = Math.min(1, (speedKmh - 120) / 100);
-    return THREE.MathUtils.lerp(0.215, 0.115, t);
+    // Taper smoothly from 34 deg at low speed down to 7.5 deg at 240 km/h
+    const t = Math.pow(THREE.MathUtils.clamp(speedKmh / 240, 0, 1), 0.78);
+    return THREE.MathUtils.lerp(MAX_STEER_LOW_RAD, MAX_STEER_HIGH_RAD, t);
   }
 
   /**
-   * 13B-REW Sequential Twin-Turbo Torque Curve (Nm):
-   *  - Smooth progressive primary-turbo pull starting at 2,500 RPM
-   *  - Distinct secondary-turbo crossover surge past 4,500 RPM screaming to 8,200 RPM
-   *  - Calibrated for real-world 0-100 km/h in ~5.1-5.3 s and ~255 km/h top speed in 5th gear
+   * Stage 1 RB26DETT 2.6L Inline-6 Twin-Turbo Torque Curve (480 HP / 530 Nm peak):
+   *  - Immediate crisp response off the line, twin-turbos spooling hard past 3,400 RPM
+   *  - Broad 530 Nm plateau across 4,200..6,800 RPM carrying 480 HP all the way to 8,200 RPM redline!
+   *  - Calibrated for 0-100 km/h in ~3.8-4.0 s, fierce 160-220 km/h pull, and ~285 km/h top speed
    */
-  private evaluate13BEngineTorque(rpm: number, boostBar: number): number {
+  private evaluateRB26Torque(rpm: number, boostBar: number): number {
     const r = THREE.MathUtils.clamp(rpm, IDLE_RPM, MAX_RPM);
-    // Low-end rotary base torque
-    const baseLow = 148 + THREE.MathUtils.smoothstep(r, 1200, 3200) * 98;
-    // Primary turbo spools smoothly from 2,500 RPM
-    const primaryTurbo = THREE.MathUtils.smoothstep(r, 2300, 4200) * 44;
-    // Distinct secondary sequential turbo surge kicking in past 4,500 RPM!
-    const secondarySurge =
-      THREE.MathUtils.smoothstep(r, 4450, 5600) *
-      (1.0 - THREE.MathUtils.smoothstep(r, 7850, 8550) * 0.22) *
-      66;
-    const boostContrib = Math.max(0, boostBar) * 32;
-    return (baseLow + primaryTurbo + secondarySurge + boostContrib) * this.tuning.enginePower;
+    // Strong inline-6 off-boost torque + rapid twin-turbo hit from 3,000-4,400 RPM
+    const baseCurve = 250 + THREE.MathUtils.smoothstep(r, 1200, 3200) * 115;
+    const twinTurboSurge =
+      THREE.MathUtils.smoothstep(r, 2900, 4400) *
+      (1.0 - THREE.MathUtils.smoothstep(r, 7500, 8250) * 0.15) *
+      125;
+    const boostBonus = Math.max(0, boostBar) * 34; // +47 Nm at 1.4 BAR -> ~535 Nm peak!
+    return (baseCurve + twinTurboSurge + boostBonus) * this.tuning.enginePower;
   }
 
   private getNormalizedCompression(wheelIdx: number): number {
@@ -510,8 +585,7 @@ export class VehiclePhysics {
     dt: number,
     rawThrottle: number,
     rawBackward: boolean,
-    rawLeft: boolean,
-    rawRight: boolean,
+    rawSteerInput: number,
     rawHandbrake: boolean,
     activeDirection: SpawnDirection
   ): void {
@@ -526,9 +600,9 @@ export class VehiclePhysics {
     const rot = this.chassisBody.rotation();
     const q = this.currQuat.set(rot.x, rot.y, rot.z, rot.w);
 
-    const forwardVec = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
-    const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
-    const rightVec = new THREE.Vector3(-1, 0, 0).applyQuaternion(q);
+    const forwardVec = this.scratchFwd.set(0, 0, 1).applyQuaternion(q);
+    const upVec = this.scratchUp.set(0, 1, 0).applyQuaternion(q);
+    const rightVec = this.scratchRight.set(-1, 0, 0).applyQuaternion(q);
 
     const vFwd = this.chassisVel.dot(forwardVec);
     const vLat = this.chassisVel.dot(rightVec);
@@ -539,15 +613,15 @@ export class VehiclePhysics {
     const horizLen = Math.max(0.25, Math.hypot(forwardVec.x, forwardVec.z));
     const gradePct = (forwardVec.y / horizLen) * 100.0;
 
-    // 1. Continuous Analog Throttle / ABS Brake / Reverse Resolution
+    // 1. Clean Throttle / Brake / Reverse Resolution (GUARANTEED zero stuck brakes!)
     const clampedThrottle = THREE.MathUtils.clamp(rawThrottle, 0, 1);
     let targetThrottle = 0;
     let targetBrake = 0;
 
     if (!this.isManualGear) {
       if (this.gear >= 1) {
-        if (rawBackward) {
-          if (vFwd > 1.25) {
+        if (rawBackward && clampedThrottle < 0.02) {
+          if (vFwd > 1.2) {
             targetBrake = 1.0;
           } else {
             this.gear = -1;
@@ -555,6 +629,7 @@ export class VehiclePhysics {
           }
         } else if (clampedThrottle > 0.001) {
           targetThrottle = clampedThrottle;
+          targetBrake = 0.0;
         }
       } else if (this.gear === -1) {
         if (clampedThrottle > 0.001) {
@@ -563,128 +638,168 @@ export class VehiclePhysics {
           } else {
             this.gear = 1;
             targetThrottle = clampedThrottle;
+            targetBrake = 0.0;
           }
         } else if (rawBackward) {
           targetThrottle = 0.72;
+          targetBrake = 0.0;
         }
       }
     } else {
       targetThrottle = clampedThrottle;
-      targetBrake = rawBackward ? 1.0 : 0.0;
+      targetBrake = rawBackward && clampedThrottle < 0.02 ? 1.0 : 0.0;
     }
 
     this.smoothedThrottle = THREE.MathUtils.lerp(
       this.smoothedThrottle,
       targetThrottle,
-      1 - Math.exp(-dt * 22.0)
+      1 - Math.exp(-dt * 26.0)
     );
-    this.smoothedBrake = THREE.MathUtils.lerp(
-      this.smoothedBrake,
-      targetBrake,
-      1 - Math.exp(-dt * 24.0)
-    );
-    this.smoothedHandbrake = THREE.MathUtils.lerp(
-      this.smoothedHandbrake,
-      rawHandbrake ? 1.0 : 0.0,
-      1 - Math.exp(-dt * 24.0)
-    );
+    // Instant brake release whenever throttle > 0 so brakes NEVER stick!
+    this.smoothedBrake =
+      targetThrottle > 0.02
+        ? 0.0
+        : THREE.MathUtils.lerp(this.smoothedBrake, targetBrake, 1 - Math.exp(-dt * 28.0));
+    this.smoothedHandbrake = rawHandbrake
+      ? THREE.MathUtils.lerp(this.smoothedHandbrake, 1.0, 1 - Math.exp(-dt * 26.0))
+      : THREE.MathUtils.lerp(this.smoothedHandbrake, 0.0, 1 - Math.exp(-dt * 34.0));
+    if (!rawHandbrake && this.smoothedHandbrake < 0.02) {
+      this.smoothedHandbrake = 0.0;
+    }
 
-    // 2. Authentic 5-Speed FD3S Gearbox (upshift 8,150 RPM, downshift 4,200 RPM, redline 8,500 RPM)
+    // 2. Getrag 233 6-Speed Close-Ratio Gearbox (upshift 7,950 RPM, aggressive downshift 4,400 RPM, redline 8,200 RPM)
     this.shiftTimer = Math.max(0, this.shiftTimer - dt);
     this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
+    this.revMatchTimer = Math.max(0, this.revMatchTimer - dt);
+    if (this.shiftJolt > 0) {
+      this.shiftJolt = Math.max(0, this.shiftJolt - dt / 0.14);
+    }
 
-    const activeRatio = GEAR_RATIOS[this.gear] ?? 3.483;
-    const wheelOmega = Math.abs(vFwd) / RX7_WHEEL_RADIUS;
+    const activeRatio = GEAR_RATIOS[this.gear] ?? 3.827;
+    const wheelOmega = Math.abs(vFwd) / R34_WHEEL_RADIUS;
     const wheelDrivenRpm =
       (wheelOmega * Math.abs(activeRatio) * FINAL_DRIVE * 60) / (2 * Math.PI);
-    const launchSlipRpm = IDLE_RPM + this.smoothedThrottle * 2900;
-    const targetRpm = Math.min(MAX_RPM + 80, Math.max(IDLE_RPM, wheelDrivenRpm, launchSlipRpm));
-    this.rpm = THREE.MathUtils.lerp(this.rpm, targetRpm, 1 - Math.exp(-dt * 26.0));
+    const launchSlipRpm = IDLE_RPM + this.smoothedThrottle * 3350;
+    const blipRpm = this.revMatchTimer > 0 ? this.revMatchTargetRpm : 0;
+    const targetRpm = Math.min(
+      MAX_RPM + 80,
+      Math.max(IDLE_RPM, wheelDrivenRpm, launchSlipRpm, blipRpm)
+    );
+    const rpmLerpRate = this.revMatchTimer > 0 ? 38.0 : 28.0;
+    this.rpm = THREE.MathUtils.lerp(this.rpm, targetRpm, 1 - Math.exp(-dt * rpmLerpRate));
 
     if (!this.isManualGear && this.gear >= 1 && this.shiftCooldown <= 0) {
-      const upshiftRpm = 8150;
-      const downshiftRpm = 4200 + (this.smoothedThrottle > 0.75 ? 250 : 0);
+      const upshiftRpm = 7950;
+      const downshiftRpm =
+        4400 + (this.smoothedThrottle > 0.7 ? 380 : 0) + (this.smoothedBrake > 0.35 ? 450 : 0);
 
-      if (this.gear < 5 && this.rpm >= upshiftRpm && vFwd > 5.0 && this.smoothedHandbrake < 0.2) {
+      if (this.gear < 6 && this.rpm >= upshiftRpm && vFwd > 5.0 && this.smoothedHandbrake < 0.2) {
         this.gear += 1;
-        this.shiftTimer = 0.09;
-        this.shiftCooldown = 0.28;
+        this.shiftTimer = 0.072;
+        this.shiftCooldown = 0.24;
+        this.shiftJolt = 0.85;
       } else if (this.gear > 1 && this.rpm < downshiftRpm) {
         const lowerRatio = GEAR_RATIOS[this.gear - 1];
         const projectedRpm = wheelDrivenRpm * (lowerRatio / Math.abs(activeRatio));
-        if (projectedRpm < 7750) {
+        if (projectedRpm < 7550) {
           this.gear -= 1;
-          this.shiftTimer = 0.07;
-          this.shiftCooldown = 0.25;
+          this.shiftTimer = 0.068;
+          this.shiftCooldown = 0.24;
+          this.triggerDownshiftRevMatch(this.gear, vFwd);
         }
       }
     }
 
-    if (this.rpm >= 8490) {
+    if (this.rpm >= MAX_RPM - 15) {
       this.revLimiterCut = true;
-    } else if (this.rpm <= 8320) {
+    } else if (this.rpm <= MAX_RPM - 180) {
       this.revLimiterCut = false;
     }
 
-    // Sequential twin-turbo boost profile: primary spool (~0.55 bar) -> secondary crossover (~0.98 bar > 4,500 RPM)
-    const primarySpool = THREE.MathUtils.smoothstep(this.rpm, 2200, 4000) * 0.56;
-    const secondarySpool = THREE.MathUtils.smoothstep(this.rpm, 4450, 5600) * 0.44;
+    // Stage 1 Twin-Turbo Boost Profile (-0.35 BAR vacuum -> +1.40 BAR full boost past 3,600 RPM)
+    const spoolCurve = THREE.MathUtils.smoothstep(this.rpm, 2400, 4400);
     const desiredBoost =
-      this.smoothedThrottle > 0.10 && this.shiftTimer <= 0
-        ? -0.22 + this.smoothedThrottle * (0.28 + primarySpool + secondarySpool)
-        : -0.35;
+      this.smoothedThrottle > 0.08 && this.shiftTimer <= 0
+        ? -0.25 + this.smoothedThrottle * (0.35 + spoolCurve * 1.30)
+        : -0.38;
     this.boostBar = THREE.MathUtils.lerp(
       this.boostBar,
       desiredBoost,
-      1 - Math.exp(-dt * (desiredBoost > this.boostBar ? 5.6 : 9.8))
+      1 - Math.exp(-dt * (desiredBoost > this.boostBar ? 6.8 : 11.0))
     );
 
     const effectiveThrottle =
       this.shiftTimer > 0 || this.revLimiterCut ? 0.0 : this.smoothedThrottle;
-    const engineTorque = this.evaluate13BEngineTorque(this.rpm, this.boostBar) * effectiveThrottle;
-    let totalWheelForce = (engineTorque * activeRatio * FINAL_DRIVE * 0.90) / RX7_WHEEL_RADIUS;
-    // Realistic FD3S RWD tire launch envelope for authentic ~5.1-5.3 s 0-100 km/h
-    totalWheelForce = THREE.MathUtils.clamp(totalWheelForce, -7600, 7950);
+    const engineTorque = this.evaluateRB26Torque(this.rpm, this.boostBar) * effectiveThrottle;
+    let totalWheelForce = (engineTorque * activeRatio * FINAL_DRIVE * 0.91) / R34_WHEEL_RADIUS;
+    // ATTESA E-TS PRO 4-tire launch traction envelope (~0.93 g launch -> 0-100 km/h in ~3.8-4.0 s!)
+    totalWheelForce = THREE.MathUtils.clamp(totalWheelForce, -10500, 14600);
 
-    // Rotary engine braking on lift-off
-    if (this.smoothedThrottle < 0.05 && Math.abs(vFwd) > 1.5 && this.gear !== 0) {
+    // Inline-6 engine braking on throttle lift-off
+    if (this.smoothedThrottle < 0.04 && Math.abs(vFwd) > 1.5 && this.gear !== 0) {
       totalWheelForce +=
-        -Math.sign(vFwd) * (150 + (this.rpm / MAX_RPM) * 580 * (Math.abs(activeRatio) / 2.015));
+        -Math.sign(vFwd) * (160 + (this.rpm / MAX_RPM) * 520 * (Math.abs(activeRatio) / 2.36));
     }
 
-    // PURE RWD (0% front / 100% rear) with smooth Torsen LSD split
-    const rearDrive = this.smoothedHandbrake > 0.25 ? 0 : totalWheelForce * 0.5;
-    this.vehicle.setWheelEngineForce(0, 0);
-    this.vehicle.setWheelEngineForce(1, 0);
-    this.vehicle.setWheelEngineForce(2, rearDrive);
-    this.vehicle.setWheelEngineForce(3, rearDrive);
-
-    // 3. Sharp, Surgical Steering + Smooth FD Counter-Steer Recovery
-    const maxSteer = this.computeMaxSteerAngle(speedKmh);
-    const rawSteer = (rawLeft ? 1 : 0) - (rawRight ? 1 : 0);
-    let targetSteer = rawSteer * maxSteer;
-
-    const slipAngle = speedMs > 3.5 ? Math.atan2(vLat, Math.max(2.5, Math.abs(vFwd))) : 0;
+    // 3. ATTESA E-TS PRO Dynamic AWD Split:
+    //    Default 15% Front / 85% Rear -> shifts smoothly up to 45% Front / 55% Rear under hard launch or slip!
+    const slipAngle = speedMs > 3.0 ? Math.atan2(vLat, Math.max(2.5, Math.abs(vFwd))) : 0;
     const absSlipDeg = THREE.MathUtils.radToDeg(Math.abs(slipAngle));
-    if (speedMs > 6.0 && absSlipDeg > 6.5) {
-      const slideFactor = THREE.MathUtils.smoothstep(absSlipDeg, 6.5, 19.0);
-      const assistGain = (rawSteer === 0 ? 0.50 : 0.24) * slideFactor;
+
+    const launchDemand =
+      this.gear <= 2 && this.smoothedThrottle > 0.65 && speedKmh < 85
+        ? 0.30 * (1 - speedKmh / 95)
+        : 0;
+    const slipDemand =
+      !rawHandbrake && this.smoothedThrottle > 0.35
+        ? THREE.MathUtils.smoothstep(absSlipDeg, 7.5, 22.0) * 0.28
+        : 0;
+    const targetFrontSplit = rawHandbrake
+      ? 0.10
+      : THREE.MathUtils.clamp(0.15 + Math.max(launchDemand, slipDemand), 0.15, 0.45);
+    this.attesaFrontSplit = THREE.MathUtils.lerp(
+      this.attesaFrontSplit,
+      targetFrontSplit,
+      1 - Math.exp(-dt * 12.0)
+    );
+
+    const frontPerWheel = Number.isFinite(totalWheelForce)
+      ? (totalWheelForce * this.attesaFrontSplit) * 0.5
+      : 0;
+    const rearPerWheel =
+      this.smoothedHandbrake > 0.25 || !Number.isFinite(totalWheelForce)
+        ? 0
+        : (totalWheelForce * (1.0 - this.attesaFrontSplit)) * 0.5;
+
+    this.vehicle.setWheelEngineForce(0, frontPerWheel);
+    this.vehicle.setWheelEngineForce(1, frontPerWheel);
+    this.vehicle.setWheelEngineForce(2, rearPerWheel);
+    this.vehicle.setWheelEngineForce(3, rearPerWheel);
+
+    // 4. Speed-Sensitive Steering (34 deg -> 7.5 deg at 240 km/h) + Smart Drift Counter-Steer Assist
+    const maxSteer = this.computeMaxSteerAngle(speedKmh);
+    const clampedSteerInput = THREE.MathUtils.clamp(rawSteerInput, -1, 1);
+    let targetSteer = clampedSteerInput * maxSteer;
+
+    if (speedMs > 5.0 && absSlipDeg > 5.0) {
+      const slideFactor = THREE.MathUtils.smoothstep(absSlipDeg, 5.0, 17.5);
+      const isNeutral = Math.abs(clampedSteerInput) < 0.08;
+      const assistGain = (isNeutral ? 0.60 : 0.30) * slideFactor;
       const counterSteer = THREE.MathUtils.clamp(
         -slipAngle * assistGain,
-        -maxSteer * 0.65,
-        maxSteer * 0.65
+        -maxSteer * 0.74,
+        maxSteer * 0.74
       );
-      targetSteer =
-        rawSteer === 0
-          ? counterSteer
-          : THREE.MathUtils.clamp(targetSteer + counterSteer * 0.38, -maxSteer, maxSteer);
+      targetSteer = isNeutral
+        ? counterSteer
+        : THREE.MathUtils.clamp(targetSteer + counterSteer * 0.44, -maxSteer, maxSteer);
     }
 
-    const steerRate = rawSteer !== 0 ? 15.5 : 24.0;
+    const steerTrackRate = Math.abs(clampedSteerInput) > 0.05 ? 18.5 : 23.0;
     this.currentSteering = THREE.MathUtils.lerp(
       this.currentSteering,
       targetSteer,
-      1 - Math.exp(-dt * steerRate)
+      1 - Math.exp(-dt * steerTrackRate)
     );
 
     const leftAck = this.currentSteering > 0 ? 1.04 : 0.96;
@@ -692,36 +807,39 @@ export class VehiclePhysics {
     this.vehicle.setWheelSteering(0, this.currentSteering * leftAck);
     this.vehicle.setWheelSteering(1, this.currentSteering * rightAck);
 
-    // 4. Balanced 65/35 ABS Brakes + Heavy Mid-Corner Throttle / Handbrake RWD Drift Control
-    const maxBrakeImpulse = 128;
-    const frontBrake = this.smoothedBrake * maxBrakeImpulse * this.tuning.brakeBias;
-    const rearBrake = this.smoothedBrake * maxBrakeImpulse * (1.0 - this.tuning.brakeBias);
-    const hbBrake = this.smoothedHandbrake * 92;
+    // 5. Brembo 65/35 ABS Brakes (strictly 0 when accelerating!) + Playful Spacebar Drift Handbrake
+    const maxBrakeImpulse = 148;
+    const frontBrake =
+      this.smoothedThrottle > 0.02 ? 0.0 : this.smoothedBrake * maxBrakeImpulse * this.tuning.brakeBias;
+    const rearBrake =
+      this.smoothedThrottle > 0.02
+        ? 0.0
+        : this.smoothedBrake * maxBrakeImpulse * (1.0 - this.tuning.brakeBias);
+    const hbBrake = this.smoothedHandbrake > 0.02 ? this.smoothedHandbrake * 104 : 0.0;
 
     this.vehicle.setWheelBrake(0, frontBrake);
     this.vehicle.setWheelBrake(1, frontBrake);
     this.vehicle.setWheelBrake(2, Math.max(rearBrake, hbBrake));
     this.vehicle.setWheelBrake(3, Math.max(rearBrake, hbBrake));
 
-    // Heavy mid-corner throttle induces subtle controllable power-oversteer; Space/Handbrake opens smooth FD drift
     const powerOversteer =
       this.gear >= 1 &&
       this.gear <= 3 &&
-      this.smoothedThrottle > 0.84 &&
+      this.smoothedThrottle > 0.85 &&
       Math.abs(this.currentSteering) > 0.10 &&
-      speedKmh > 38 &&
-      speedKmh < 145
-        ? 0.24 * ((this.smoothedThrottle - 0.84) / 0.16)
+      speedKmh > 42 &&
+      speedKmh < 160
+        ? 0.22 * ((this.smoothedThrottle - 0.85) / 0.15)
         : 0;
-    const targetDriftRelax = rawHandbrake ? 0.38 : 1.0 - powerOversteer;
+    const targetDriftRelax = rawHandbrake ? 0.34 : 1.0 - powerOversteer;
     this.rearDriftRelax = THREE.MathUtils.lerp(
       this.rearDriftRelax,
       targetDriftRelax,
-      1 - Math.exp(-dt * (rawHandbrake ? 16.0 : 8.5))
+      1 - Math.exp(-dt * (rawHandbrake ? 16.0 : 9.0))
     );
     for (const rw of [2, 3]) {
       this.vehicle.setWheelFrictionSlip(rw, this.tuning.rearGrip * this.rearDriftRelax);
-      this.vehicle.setWheelSideFrictionStiffness(rw, 1.54 * this.rearDriftRelax);
+      this.vehicle.setWheelSideFrictionStiffness(rw, 1.72 * this.rearDriftRelax);
     }
 
     // CRITICAL: Wheel raycasts ONLY query Group 1 (asphalt) — NEVER Group 2 (guardrails/barricades)!
@@ -737,7 +855,7 @@ export class VehiclePhysics {
     }
     const groundRatio = grounded / 4.0;
 
-    // 5. Anti-Roll Bars + Pitch Damping (weighty FD3S planted stance)
+    // 6. High-Bite Anti-Roll Bars + Pitch Damping (strictly clamped to [-8000, 8000] N + NaN-guarded!)
     const cFL = this.getNormalizedCompression(0);
     const cFR = this.getNormalizedCompression(1);
     const cRL = this.getNormalizedCompression(2);
@@ -746,32 +864,31 @@ export class VehiclePhysics {
     const frontGrounded = this.vehicle.wheelIsInContact(0) || this.vehicle.wheelIsInContact(1);
     const rearGrounded = this.vehicle.wheelIsInContact(2) || this.vehicle.wheelIsInContact(3);
 
-    let arbTorque = 0;
-    if (frontGrounded) arbTorque += (cFL - cFR) * 7400;
-    if (rearGrounded) arbTorque += (cRL - cRR) * 6800;
+    let arbForce = 0;
+    if (frontGrounded) arbForce += (cFL - cFR) * 7600;
+    if (rearGrounded) arbForce += (cRL - cRR) * 7000;
+    arbForce = THREE.MathUtils.clamp(Number.isFinite(arbForce) ? arbForce : 0, -8000, 8000);
 
     if (frontGrounded || rearGrounded) {
-      const netRollTorqueImpulse = (arbTorque - rollRate * 1580) * dt;
-      const pitchDampImpulse = -pitchRate * 880 * dt;
-      this.chassisBody.applyTorqueImpulse(
-        {
-          x: forwardVec.x * netRollTorqueImpulse + rightVec.x * pitchDampImpulse,
-          y: forwardVec.y * netRollTorqueImpulse + rightVec.y * pitchDampImpulse,
-          z: forwardVec.z * netRollTorqueImpulse + rightVec.z * pitchDampImpulse,
-        },
-        true
-      );
+      const netRollTorqueImpulse = (arbForce - rollRate * 2100) * dt;
+      const pitchDampImpulse = -pitchRate * 1150 * dt;
+      const tx = forwardVec.x * netRollTorqueImpulse + rightVec.x * pitchDampImpulse;
+      const ty = forwardVec.y * netRollTorqueImpulse + rightVec.y * pitchDampImpulse;
+      const tz = forwardVec.z * netRollTorqueImpulse + rightVec.z * pitchDampImpulse;
+      if (Number.isFinite(tx) && Number.isFinite(ty) && Number.isFinite(tz)) {
+        this.chassisBody.applyTorqueImpulse({ x: tx, y: ty, z: tz }, true);
+      }
     }
 
-    // 6. Smooth LSD Traction, Pacejka Lateral Bite & Yaw-Damping Stabilizer
+    // 7. High-Bite Lateral Cornering Grip, Brembo ABS Braking & Yaw-Stabilization
     if (grounded >= 2) {
       const gripNorm = (this.tuning.frontGrip + this.tuning.rearGrip) / 6.20;
-      const pacejka = Math.sin(1.32 * Math.atan(9.6 * slipAngle));
-      const driftCatch = THREE.MathUtils.smoothstep(absSlipDeg, 26, 40) * 0.90;
-      const latStiffScale = THREE.MathUtils.lerp(0.32 + driftCatch, 1.0, this.rearDriftRelax);
+      const pacejka = Math.sin(1.34 * Math.atan(10.2 * slipAngle));
+      const driftCatch = THREE.MathUtils.smoothstep(absSlipDeg, 25, 39) * 0.92;
+      const latStiffScale = THREE.MathUtils.lerp(0.30 + driftCatch, 1.0, this.rearDriftRelax);
 
-      const latStabilizerForce = -pacejka * 12800 * gripNorm * groundRatio * latStiffScale;
-      const maxCancelImpulse = Math.abs(vLat) * RX7_MASS_KG * 0.55;
+      const latStabilizerForce = -pacejka * 16400 * gripNorm * groundRatio * latStiffScale;
+      const maxCancelImpulse = Math.abs(vLat) * R34_MASS_KG * 0.58;
       const latImpulseMag =
         Math.sign(latStabilizerForce) * Math.min(Math.abs(latStabilizerForce * dt), maxCancelImpulse);
 
@@ -784,11 +901,11 @@ export class VehiclePhysics {
         true
       );
 
-      if (this.smoothedBrake > 0.04 && Math.abs(vFwd) > 0.8) {
-        const absDecelForce = -Math.sign(vFwd) * this.smoothedBrake * 11400 * gripNorm * groundRatio;
+      if (this.smoothedBrake > 0.04 && this.smoothedThrottle < 0.02 && Math.abs(vFwd) > 0.8) {
+        const absDecelForce = -Math.sign(vFwd) * this.smoothedBrake * 15600 * gripNorm * groundRatio;
         const absImp =
           Math.sign(absDecelForce) *
-          Math.min(Math.abs(absDecelForce * dt), Math.abs(vFwd) * RX7_MASS_KG * 0.55);
+          Math.min(Math.abs(absDecelForce * dt), Math.abs(vFwd) * R34_MASS_KG * 0.58);
         this.chassisBody.applyImpulse(
           {
             x: forwardVec.x * absImp,
@@ -799,19 +916,19 @@ export class VehiclePhysics {
         );
       }
 
-      const kinematicYaw = (vFwd / RX7_WHEELBASE) * Math.tan(this.currentSteering * 0.94);
+      const kinematicYaw = (vFwd / R34_WHEELBASE) * Math.tan(this.currentSteering * 0.95);
       const yawError = yawRate - kinematicYaw;
-      const yawDampGain = THREE.MathUtils.lerp(1500, 3900, this.rearDriftRelax) * groundRatio;
+      const yawDampGain = THREE.MathUtils.lerp(1850, 4800, this.rearDriftRelax) * groundRatio;
       let yawTorqueImp = -yawError * yawDampGain * dt;
 
       if (
         (rawHandbrake || powerOversteer > 0.08) &&
         speedKmh > 28 &&
         Math.abs(this.currentSteering) > 0.04 &&
-        absSlipDeg < 29
+        absSlipDeg < 30
       ) {
-        const kickScale = rawHandbrake ? 2900 : 1200 * (powerOversteer / 0.24);
-        yawTorqueImp += Math.sign(this.currentSteering) * kickScale * (1 - absSlipDeg / 32) * dt;
+        const kickScale = rawHandbrake ? 3600 : 1450 * (powerOversteer / 0.22);
+        yawTorqueImp += Math.sign(this.currentSteering) * kickScale * (1 - absSlipDeg / 34) * dt;
       }
 
       this.chassisBody.applyTorqueImpulse(
@@ -824,30 +941,30 @@ export class VehiclePhysics {
       );
     }
 
-    // 7. Speed-Scaled Aerodynamic Downforce + Calibrated Drag (~255 km/h terminal velocity in 5th)
-    if (speedMs > 2.0) {
-      const downforceMag = 0.36 * speedMs * speedMs;
-      const dragCoeff = 0.58;
-      this.chassisBody.applyImpulse(
-        {
-          x: (-upVec.x * downforceMag - this.chassisVel.x * dragCoeff * speedMs) * dt,
-          y: (-upVec.y * downforceMag - this.chassisVel.y * 0.14 * speedMs) * dt,
-          z: (-upVec.z * downforceMag - this.chassisVel.z * dragCoeff * speedMs) * dt,
-        },
-        true
-      );
+    // 8. Speed-Scaled Aerodynamic Downforce + Realistic Cd ~0.34 Aero Drag (~285 km/h top speed, NaN-guarded)
+    if (speedMs > 0.8 && Number.isFinite(speedMs)) {
+      const clampedSpd = Math.min(speedMs, 110);
+      const downforceMag = 0.44 * clampedSpd * clampedSpd;
+      const rollingAndDrivetrain = (210 + 11.5 * clampedSpd) / Math.max(clampedSpd, 1.0);
+      const totalDragOverV = AERO_DRAG_COEFF * clampedSpd + rollingAndDrivetrain;
+      const ix = (-upVec.x * downforceMag - this.chassisVel.x * totalDragOverV) * dt;
+      const iy = (-upVec.y * downforceMag - this.chassisVel.y * 0.14 * clampedSpd) * dt;
+      const iz = (-upVec.z * downforceMag - this.chassisVel.z * totalDragOverV) * dt;
+      if (Number.isFinite(ix) && Number.isFinite(iy) && Number.isFinite(iz)) {
+        this.chassisBody.applyImpulse({ x: ix, y: iy, z: iz }, true);
+      }
     }
 
-    // 8. Soft Self-Righting Restoring Torque + Auto-Unflip
+    // 9. Soft Self-Righting Restoring Torque + Auto-Unflip
     if (upVec.y < 0.72) {
-      const restoreAxis = upVec.clone().cross(this.worldUp);
+      const restoreAxis = this.scratchRestoreAxis.copy(upVec).cross(this.worldUp);
       const tiltSeverity = THREE.MathUtils.clamp((0.72 - upVec.y) / 0.72, 0, 1);
-      const rightingStrength = 9000 * tiltSeverity;
+      const rightingStrength = 10800 * tiltSeverity;
       this.chassisBody.applyTorqueImpulse(
         {
-          x: (restoreAxis.x * rightingStrength - this.chassisAngVel.x * 900 * tiltSeverity) * dt,
-          y: (restoreAxis.y * rightingStrength - this.chassisAngVel.y * 480 * tiltSeverity) * dt,
-          z: (restoreAxis.z * rightingStrength - this.chassisAngVel.z * 900 * tiltSeverity) * dt,
+          x: (restoreAxis.x * rightingStrength - this.chassisAngVel.x * 1050 * tiltSeverity) * dt,
+          y: (restoreAxis.y * rightingStrength - this.chassisAngVel.y * 520 * tiltSeverity) * dt,
+          z: (restoreAxis.z * rightingStrength - this.chassisAngVel.z * 1050 * tiltSeverity) * dt,
         },
         true
       );
@@ -864,7 +981,82 @@ export class VehiclePhysics {
       this.flippedTimer = Math.max(0, this.flippedTimer - dt * 2.5);
     }
 
+    // Record pre-step velocity so we can detect & stabilize sudden guardrail / barrier impacts
+    this.preStepVel.copy(this.chassisVel);
+    const preFwdSpeed = vFwd;
+
     this.world.step();
+
+    // 10. Glancing Wall-Scrape Stabilization (zero pinball spinning, ~80% tangential glide, 0.18 s impact jolt)
+    const postLv = this.chassisBody.linvel();
+    const postAv = this.chassisBody.angvel();
+    const dvx = postLv.x - this.preStepVel.x;
+    const dvz = postLv.z - this.preStepVel.z;
+    const deltaH = Math.hypot(dvx, dvz);
+
+    if (deltaH > 1.85 && Number.isFinite(deltaH)) {
+      const clampedYaw = THREE.MathUtils.clamp(postAv.y, -2.2, 2.2);
+      const ax = postAv.x * 0.30;
+      const az = postAv.z * 0.30;
+      if (Number.isFinite(ax) && Number.isFinite(clampedYaw) && Number.isFinite(az)) {
+        this.chassisBody.setAngvel({ x: ax, y: clampedYaw, z: az }, true);
+      }
+
+      const postFwd = postLv.x * forwardVec.x + postLv.y * forwardVec.y + postLv.z * forwardVec.z;
+      const postLat = postLv.x * rightVec.x + postLv.y * rightVec.y + postLv.z * rightVec.z;
+      const dampedLat = postLat * 0.35;
+      const glideFwd =
+        Math.abs(preFwdSpeed) > 3.5 && Math.sign(postFwd) === Math.sign(preFwdSpeed)
+          ? Math.sign(preFwdSpeed) * Math.max(Math.abs(postFwd), Math.abs(preFwdSpeed) * 0.80)
+          : postFwd * 0.85;
+
+      const vx = forwardVec.x * glideFwd + rightVec.x * dampedLat;
+      const vy = Math.min(postLv.y, 1.2);
+      const vz = forwardVec.z * glideFwd + rightVec.z * dampedLat;
+      if (Number.isFinite(vx) && Number.isFinite(vy) && Number.isFinite(vz)) {
+        this.chassisBody.setLinvel({ x: vx, y: vy, z: vz }, true);
+      }
+
+      const impactSeverity = THREE.MathUtils.clamp((deltaH - 1.5) / 8.5, 0.24, 1.0);
+      if (impactSeverity > this.impactJolt) {
+        this.impactJolt = impactSeverity;
+      }
+    } else if (Math.abs(postAv.y) > 2.4 && Number.isFinite(postAv.y)) {
+      this.chassisBody.setAngvel(
+        {
+          x: postAv.x * 0.6,
+          y: THREE.MathUtils.clamp(postAv.y, -2.2, 2.2),
+          z: postAv.z * 0.6,
+        },
+        true
+      );
+    } else if (!Number.isFinite(postLv.x) || !Number.isFinite(postAv.y)) {
+      // Emergency NaN recovery guard: zero velocities instead of stalling Rapier
+      this.chassisBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      this.chassisBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    }
+
+    if (this.impactJolt > 0) {
+      this.impactJolt = Math.max(0, this.impactJolt - dt / 0.18);
+    }
+
+    // Integrate wheel angular velocities so tires + Nismo rims + brake discs spin smoothly
+    const frontBrakeLock = 1.0 - this.smoothedBrake * 0.28;
+    const rearLaunchSlip =
+      this.gear === 1 && effectiveThrottle > 0.72 && Math.abs(vFwd) < 16
+        ? (effectiveThrottle - 0.72) * 14.0
+        : 0.0;
+
+    for (let i = 0; i < 4; i++) {
+      const r = this.wheelRadii[i];
+      const omega =
+        i < 2
+          ? (vFwd / r) * frontBrakeLock
+          : this.smoothedHandbrake > 0.25
+            ? 0
+            : vFwd / r + Math.sign(vFwd || 1) * rearLaunchSlip;
+      this.wheelSpinAngles[i] = (this.wheelSpinAngles[i] + omega * dt) % (Math.PI * 2000);
+    }
 
     this.distanceMeters += Math.abs(vFwd) * dt;
 
@@ -884,25 +1076,28 @@ export class VehiclePhysics {
     const hbSlipBonus =
       this.smoothedHandbrake > 0.2 && speedMs > 4.0 ? this.smoothedHandbrake * 0.55 : 0;
     const rearSlip = Math.min(1.5, latSlipRatio + hbSlipBonus);
+    const revMatchAudioPulse = this.revMatchTimer > 0 ? 0.62 * (this.revMatchTimer / 0.17) : 0;
 
-    this.telemetry = {
-      speedKmh,
-      rpm: this.rpm,
-      maxRpm: MAX_RPM,
-      gear: this.gear,
-      isManualGear: this.isManualGear,
-      throttle: this.smoothedThrottle,
-      brake: this.smoothedBrake,
-      handbrake: this.smoothedHandbrake,
-      boostBar: this.boostBar,
-      gradePercent: gradePct,
-      lateralSlip: Math.max(latSlipRatio, rearSlip * 0.85),
-      rearSlip,
-      wheelContactCount: grounded,
-      steeringAngle: this.currentSteering,
-      distanceKm: this.distanceMeters / 1000.0,
-      isRecovering: this.flippedTimer > 0.4,
-    };
+    // Mutate telemetry in-place (zero per-substep heap allocations!)
+    const tel = this.telemetry;
+    tel.speedKmh = speedKmh;
+    tel.rpm = this.rpm;
+    tel.maxRpm = MAX_RPM;
+    tel.gear = this.gear;
+    tel.isManualGear = this.isManualGear;
+    tel.throttle = Math.max(this.smoothedThrottle, revMatchAudioPulse);
+    tel.brake = this.smoothedBrake;
+    tel.handbrake = this.smoothedHandbrake;
+    tel.boostBar = this.boostBar;
+    tel.gradePercent = gradePct;
+    tel.lateralSlip = Math.max(latSlipRatio, rearSlip * 0.85);
+    tel.rearSlip = rearSlip;
+    tel.wheelContactCount = grounded;
+    tel.steeringAngle = this.currentSteering;
+    tel.distanceKm = this.distanceMeters / 1000.0;
+    tel.isRecovering = this.flippedTimer > 0.4;
+    tel.impactJolt = this.impactJolt;
+    tel.shiftJolt = this.shiftJolt;
   }
 
   public update(
@@ -913,6 +1108,7 @@ export class VehiclePhysics {
       backward: boolean;
       left: boolean;
       right: boolean;
+      steerInput?: number;
       handbrake: boolean;
     },
     activeDirection: SpawnDirection = 'uphill'
@@ -920,8 +1116,14 @@ export class VehiclePhysics {
     const clampedDt = Math.min(frameDt, 0.05);
     this.accumulator += clampedDt;
     const rawThrottle = inputs.throttle !== undefined ? inputs.throttle : inputs.forward ? 1.0 : 0.0;
+    const rawSteerInput =
+      inputs.steerInput !== undefined
+        ? inputs.steerInput
+        : (inputs.left ? 1 : 0) - (inputs.right ? 1 : 0);
 
-    while (this.accumulator >= FIXED_DT) {
+    // Strict max 2 substeps per frame so low FPS can NEVER trigger a spiral-of-death tab freeze!
+    let substeps = 0;
+    while (this.accumulator >= FIXED_DT && substeps < 2) {
       this.prevPos.copy(this.currPos);
       this.prevQuat.copy(this.currQuat);
 
@@ -929,21 +1131,27 @@ export class VehiclePhysics {
         FIXED_DT,
         rawThrottle,
         inputs.backward,
-        inputs.left,
-        inputs.right,
+        rawSteerInput,
         inputs.handbrake,
         activeDirection
       );
 
       const t = this.chassisBody.translation();
       const r = this.chassisBody.rotation();
-      this.currPos.set(t.x, t.y, t.z);
-      this.currQuat.set(r.x, r.y, r.z, r.w);
+      if (Number.isFinite(t.x) && Number.isFinite(t.y) && Number.isFinite(t.z)) {
+        this.currPos.set(t.x, t.y, t.z);
+        this.currQuat.set(r.x, r.y, r.z, r.w);
+      }
 
       this.accumulator -= FIXED_DT;
+      substeps++;
     }
 
-    const alpha = this.accumulator / FIXED_DT;
+    if (substeps === 2 && this.accumulator > FIXED_DT) {
+      this.accumulator = FIXED_DT;
+    }
+
+    const alpha = THREE.MathUtils.clamp(this.accumulator / FIXED_DT, 0, 1);
     this.syncVisualRig(alpha);
     return this.telemetry;
   }
@@ -953,48 +1161,36 @@ export class VehiclePhysics {
     chassisRoot.position.lerpVectors(this.prevPos, this.currPos, alpha);
     chassisRoot.quaternion.slerpQuaternions(this.prevQuat, this.currQuat, alpha);
 
-    const wheelLocalPos = new THREE.Vector3();
-    const localQuat = new THREE.Quaternion();
-    const carrierQuat = new THREE.Quaternion();
-    const euler = new THREE.Euler(0, 0, 0, 'YXZ');
-
     for (let i = 0; i < 4; i++) {
-      const wheelObj = this.heroCar.wheels[i];
-      const carrierObj = this.heroCar.caliperCarriers[i];
+      const corner = this.heroCar.wheelCorners[i];
       const conn = this.vehicle.wheelChassisConnectionPointCs(i);
-      const suspLen = this.vehicle.wheelSuspensionLength(i) ?? 0.165;
-      const steer = this.vehicle.wheelSteering(i) ?? 0;
-      const spin = this.vehicle.wheelRotation(i) ?? 0;
+      const suspLen = this.vehicle.wheelSuspensionLength(i) ?? SUSPENSION_REST * 0.80;
+      const steer = i < 2 ? (this.vehicle.wheelSteering(i) ?? 0) : 0;
 
       if (conn) {
-        wheelLocalPos.set(conn.x, conn.y - suspLen, conn.z);
+        corner.steerPivot.position.set(conn.x, conn.y - suspLen, conn.z);
       } else {
-        wheelLocalPos.copy(this.heroCar.wheelRestOffsets[i]);
+        corner.steerPivot.position.copy(corner.restOffset);
       }
-
-      wheelLocalPos.applyQuaternion(chassisRoot.quaternion).add(chassisRoot.position);
-      wheelObj.position.copy(wheelLocalPos);
-
-      euler.set(spin, steer, 0, 'YXZ');
-      localQuat.setFromEuler(euler);
-      wheelObj.quaternion.copy(chassisRoot.quaternion).multiply(localQuat);
-
-      // Keep brake caliper pinned to hub height & front steering angle WITHOUT spinning
-      if (carrierObj) {
-        carrierObj.position.copy(wheelLocalPos);
-        euler.set(0, steer, 0, 'YXZ');
-        carrierQuat.setFromEuler(euler);
-        carrierObj.quaternion.copy(chassisRoot.quaternion).multiply(carrierQuat);
-      }
+      corner.steerPivot.rotation.set(0, steer, 0);
+      corner.spinPivot.rotation.x = this.wheelSpinAngles[i];
     }
 
-    // Running ruby taillight glow -> bright red brake glow when braking or pulling handbrake
+    // Real R34 `red_glass` classic quad round taillights: 1.2 running -> 3.0 braking/handbrake
     const isBraking = this.telemetry.brake > 0.08 || this.telemetry.handbrake > 0.2;
-    const brakeGlow = isBraking ? 3.5 : 1.15;
+    const targetBrakeGlow = isBraking ? 3.0 : 1.2;
+    this.taillightGlow = THREE.MathUtils.lerp(this.taillightGlow, targetBrakeGlow, 0.24);
     for (const bm of this.heroCar.brakelightMaterials) {
-      bm.emissiveIntensity = brakeGlow;
+      bm.emissiveIntensity = this.taillightGlow;
     }
-    this.heroCar.rearBounceLight.intensity = isBraking ? 4.5 : 2.1;
+  }
+
+  public getWheelSpinAngles(): [number, number, number, number] {
+    this.wheelSpinsOut[0] = this.wheelSpinAngles[0];
+    this.wheelSpinsOut[1] = this.wheelSpinAngles[1];
+    this.wheelSpinsOut[2] = this.wheelSpinAngles[2];
+    this.wheelSpinsOut[3] = this.wheelSpinAngles[3];
+    return this.wheelSpinsOut;
   }
 
   public getVelocity(): THREE.Vector3 {

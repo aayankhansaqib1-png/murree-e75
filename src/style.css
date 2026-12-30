@@ -20,22 +20,29 @@
 
 html,
 body,
-#app {
-  width: 100%;
-  height: 100%;
+#app,
+canvas {
+  width: 100vw;
+  height: 100dvh;
+  margin: 0;
   overflow: hidden;
   overscroll-behavior: none;
   touch-action: none;
-  background: #0b1526;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+html,
+body,
+#app {
+  background: #1e2340;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   color: var(--text-primary);
 }
 
 canvas {
   display: block;
-  width: 100%;
-  height: 100%;
-  touch-action: none;
 }
 
 .e75-hud-root {
@@ -133,6 +140,184 @@ canvas {
   color: var(--text-secondary);
 }
 
+.e75-start-actions {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.e75-start-actions.is-visible {
+  display: flex;
+}
+
+.e75-btn-drive {
+  flex: 1 1 160px;
+  padding: 12px 20px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 169, 127, 0.72);
+  background: linear-gradient(135deg, rgba(242, 169, 59, 0.92), rgba(232, 114, 72, 0.92));
+  color: #0b111c;
+  font-family: 'Barlow Condensed', sans-serif;
+  font-size: 18px;
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  touch-action: manipulation;
+  box-shadow: 0 8px 24px rgba(242, 140, 59, 0.34);
+  transition: transform 0.1s ease, filter 0.15s ease;
+}
+
+.e75-btn-drive:active {
+  transform: scale(0.96);
+}
+
+.e75-install-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #ffffff;
+  font-family: 'Inter', sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+
+.e75-install-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.44);
+}
+
+.e75-install-btn:active {
+  transform: scale(0.96);
+}
+
+.e75-install-btn.is-hidden {
+  display: none;
+}
+
+.e75-drawer-install-wrap {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.e75-drawer-install-wrap.is-hidden {
+  display: none;
+}
+
+.e75-drawer-install-wrap .e75-install-btn {
+  width: 100%;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+/* =========================================================================
+   PORTRAIT BLOCKER OVERLAY (TOUCH DEVICES IN PORTRAIT ORIENTATION)
+   ========================================================================= */
+.e75-portrait-blocker {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  padding: 24px;
+  align-items: center;
+  justify-content: center;
+  background: rgba(18, 22, 42, 0.86);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.e75-portrait-card {
+  width: min(340px, 88vw);
+  padding: 28px 24px;
+  border-radius: 18px;
+  background: rgba(14, 18, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.e75-rotate-icon {
+  width: 58px;
+  height: 58px;
+  color: #f5a97f;
+  animation: e75-phone-tilt 2.2s ease-in-out infinite;
+}
+
+@keyframes e75-phone-tilt {
+  0%, 15% {
+    transform: rotate(0deg);
+  }
+  45%, 70% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.e75-portrait-title {
+  font-family: 'Barlow Condensed', sans-serif;
+  font-size: 24px;
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: 0.03em;
+  color: #ffffff;
+}
+
+.e75-portrait-sub {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.e75-portrait-btn {
+  margin-top: 4px;
+  width: 100%;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 169, 127, 0.65);
+  background: linear-gradient(135deg, rgba(245, 169, 127, 0.28), rgba(107, 91, 149, 0.42));
+  color: #ffffff;
+  font-family: 'Inter', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+
+.e75-portrait-btn:active {
+  transform: scale(0.96);
+}
+
+@media (pointer: coarse) and (orientation: portrait) {
+  .e75-portrait-blocker {
+    display: flex;
+  }
+}
+
 /* =========================================================================
    1. FORZA HORIZON 4 FLOATING TOP-RIGHT SPEEDOMETER (ZERO CARD BOX!)
    ========================================================================= */
@@ -143,8 +328,15 @@ canvas {
   width: 220px;
   height: 144px;
   pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
   filter: drop-shadow(0 2px 10px rgba(0, 0, 0, 0.85))
     drop-shadow(0 0 22px rgba(0, 0, 0, 0.52));
+}
+
+.fh4-hud.is-hidden {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.96);
+  visibility: hidden;
 }
 
 .fh4-svg {
@@ -275,13 +467,14 @@ canvas {
    ========================================================================= */
 .e75-topbar-icons {
   position: absolute;
-  top: max(16px, env(safe-area-inset-top));
-  left: max(16px, env(safe-area-inset-left));
+  top: max(14px, env(safe-area-inset-top));
+  left: 0;
+  padding-left: max(14px, env(safe-area-inset-left));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
-  max-width: calc(100vw - 260px);
+  max-width: calc(100vw - 240px);
   pointer-events: auto;
 }
 
@@ -292,9 +485,11 @@ canvas {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: rgba(8, 12, 20, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: rgba(255, 255, 255, 0.82);
+  background: rgba(12, 16, 28, 0.42);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: rgba(255, 255, 255, 0.86);
   cursor: pointer;
   touch-action: manipulation;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
@@ -339,9 +534,12 @@ canvas {
    ========================================================================= */
 .e75-tuning-drawer {
   position: absolute;
-  top: 62px;
-  left: max(16px, env(safe-area-inset-left));
+  top: max(58px, calc(env(safe-area-inset-top) + 44px));
+  left: max(14px, env(safe-area-inset-left));
   width: min(300px, calc(100vw - 32px));
+  max-height: calc(100dvh - 76px);
+  overflow-y: auto;
+  touch-action: pan-y;
   padding: 15px 17px;
   border-radius: 12px;
   background: var(--glass-bg-strong);
@@ -451,6 +649,35 @@ canvas {
   color: var(--text-secondary);
 }
 
+.e75-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.e75-toggle-pill {
+  min-width: 48px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.e75-toggle-pill.is-on {
+  background: rgba(242, 169, 59, 0.22);
+  border-color: rgba(242, 169, 59, 0.65);
+  color: #ffffff;
+}
+
 .e75-controls-hint b {
   color: #ffffff;
   font-family: 'JetBrains Mono', monospace;
@@ -468,20 +695,22 @@ canvas {
 
 .e75-hud-root.is-mobile-ui .cpm2-steer-cluster {
   position: absolute;
-  left: max(12px, env(safe-area-inset-left));
-  bottom: max(14px, env(safe-area-inset-bottom));
+  left: 0;
+  padding-left: max(14px, env(safe-area-inset-left));
+  bottom: max(12px, env(safe-area-inset-bottom));
   display: flex;
   align-items: flex-end;
-  gap: 2px;
+  gap: 4px;
 }
 
 .e75-hud-root.is-mobile-ui .cpm2-pedal-cluster {
   position: absolute;
-  right: max(12px, env(safe-area-inset-right));
-  bottom: max(14px, env(safe-area-inset-bottom));
+  right: 0;
+  padding-right: max(14px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
   display: flex;
   align-items: flex-end;
-  gap: 4px;
+  gap: 6px;
 }
 
 .cpm2-left-stack {
@@ -580,41 +809,87 @@ canvas {
   fill: var(--fh4-red);
 }
 
+/* Unobtrusive Live Micro-Profiler Pill (P key) tucked cleanly below top-left icon row */
+.e75-profiler-pill {
+  position: fixed;
+  top: max(56px, calc(env(safe-area-inset-top) + 42px));
+  left: max(14px, env(safe-area-inset-left));
+  z-index: 35;
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(10, 14, 22, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(240, 245, 255, 0.92);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(8px);
+}
+
+.e75-profiler-pill.is-hidden {
+  display: none;
+}
+
+.e75-scale-group {
+  display: flex;
+  gap: 4px;
+}
+
 /* =========================================================================
-   RESPONSIVE COMPACT SCALING FOR SMALL PHONES
+   LANDSCAPE MOBILE ERGONOMICS & COMPACT VIEWPORT SCALING
    ========================================================================= */
-@media (max-width: 640px) {
+@media (max-height: 520px), (max-width: 720px) {
   .fh4-hud {
-    width: 176px;
-    height: 116px;
-    top: max(10px, env(safe-area-inset-top));
-    right: max(12px, env(safe-area-inset-right));
+    width: 170px;
+    height: 112px;
+    top: max(8px, env(safe-area-inset-top));
+    right: max(14px, env(safe-area-inset-right));
   }
   .fh4-center {
-    top: 39px;
+    top: 37px;
   }
   .fh4-speed {
-    font-size: 36px;
+    font-size: 35px;
   }
   .fh4-bottom-row {
-    top: 89px;
-    gap: 8px;
+    top: 86px;
+    gap: 7px;
   }
   .e75-topbar-icons {
-    top: max(10px, env(safe-area-inset-top));
-    left: max(12px, env(safe-area-inset-left));
-    max-width: calc(100vw - 200px);
+    top: max(8px, env(safe-area-inset-top));
+    padding-left: max(14px, env(safe-area-inset-left));
+    max-width: calc(100vw - 196px);
     gap: 5px;
   }
   .e75-icon-btn {
-    width: 31px;
-    height: 31px;
+    width: 32px;
+    height: 32px;
   }
   .e75-ic {
-    width: 14px;
-    height: 14px;
+    width: 15px;
+    height: 15px;
+  }
+  .e75-profiler-pill {
+    top: max(46px, calc(env(safe-area-inset-top) + 38px));
+    font-size: 10px;
+    padding: 3px 8px;
   }
   .cpm2-touch-zone {
     padding: 8px;
+  }
+  .cpm2-arrow-svg {
+    width: clamp(66px, 11.5vw, 84px);
+  }
+  .cpm2-gas-svg {
+    width: clamp(50px, 7.6vw, 64px);
+  }
+  .cpm2-brake-svg {
+    width: clamp(68px, 10.4vw, 86px);
+  }
+  .cpm2-hb-svg {
+    width: clamp(44px, 6.6vw, 54px);
   }
 }

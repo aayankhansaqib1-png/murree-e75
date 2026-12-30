@@ -1,200 +1,377 @@
 import * as THREE from 'three';
+import { GOLDEN_SUN_DIR } from '../graphics/ProceduralEnv';
+
+interface HorizonSector {
+  group: THREE.Group;
+  localSphere: THREE.Sphere;
+  worldSphere: THREE.Sphere;
+}
 
 /**
- * Downhill Himalayan Valley Vista Atmosphere:
- *  - 2,150+ distant warm golden/amber hillside village & Islamabad/Barakahu city lights (THREE.Points)
- *    with soft circular atmospheric glow and crisp nocturnal twinkle.
- *  - Projects lights beyond 360 m along their exact view ray onto a 485 m depth shell so they stay
- *    100% visible with true perspective angles even with camera.far = 550!
+ * Spatialized Forested Murree / Margalla Mountain Ridges (8 Angular Sectors — Forward-Only Culled!):
+ *  - Splits both mid-distance forested Murree ridges AND instanced pine silhouettes into 8 independent
+ *    45-degree angular sectors with precomputed bounding spheres so sectors behind the camera are
+ *    100% culled every frame (`visible = false`), slashing GPU draw calls and triangle counts!
+ *  - Sized safely inside `camera.far` (desktop 700 m / mobile 450 m) blending smoothly into warm golden-hour fog.
  */
 export class ValleyVista {
   public readonly group = new THREE.Group();
-  private readonly uTime = { value: 0 };
+  private readonly skylineRing = new THREE.Group();
+  private readonly sectors: HorizonSector[] = [];
 
-  constructor(villageLights: [number, number, number, number][]) {
-    this.group.name = 'E75_ValleyVistaAtmosphere';
+  // Zero-GC culling scratch objects
+  private readonly camPos = new THREE.Vector3();
+  private readonly camForward = new THREE.Vector3();
+  private readonly toSector = new THREE.Vector3();
+  private readonly projScreen = new THREE.Matrix4();
+  private readonly frustum = new THREE.Frustum();
 
-    if (villageLights && villageLights.length > 0) {
-      this.buildVillageLights(villageLights);
-    }
-    this.buildValleyMistLayers();
+  constructor(isMobile = false) {
+    this.group.name = 'E75_MurreeForestedRidgesVista';
+    this.buildSpatializedMurreeSectors(isMobile);
+    this.group.add(this.skylineRing);
   }
 
-  private buildVillageLights(lights: [number, number, number, number][]): void {
-    const count = lights.length;
-    const positions = new Float32Array(count * 3);
-    const attribs = new Float32Array(count * 3); // (intensity, colorTemp, phaseSeed)
+  private hash2(x: number, y: number): number {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
 
-    for (let i = 0; i < count; i++) {
-      const [x, y, z, intensity] = lights[i];
-      positions[i * 3] = x;
-      positions[i * 3 + 1] = y;
-      positions[i * 3 + 2] = z;
+  private noise2(x: number, y: number): number {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = this.hash2(ix, iy);
+    const b = this.hash2(ix + 1, iy);
+    const c = this.hash2(ix, iy + 1);
+    const d = this.hash2(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  }
 
-      attribs[i * 3] = intensity;
-      attribs[i * 3 + 1] = Math.random();
-      attribs[i * 3 + 2] = Math.random() * Math.PI * 2;
+  private ridgedFbm(x: number, y: number): number {
+    let sum = 0;
+    let amp = 0.52;
+    let freq = 1.0;
+    for (let o = 0; o < 4; o++) {
+      const n = this.noise2(x * freq, y * freq);
+      const ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
+      sum += ridge * ridge * amp;
+      freq *= 2.08;
+      amp *= 0.48;
+    }
+    return sum;
+  }
+
+  private buildPineSilhouetteGeometry(): THREE.BufferGeometry {
+    const tiers = [
+      { rBot: 4.4, rTop: 0.9, h: 8.5, yBase: 1.5 },
+      { rBot: 3.4, rTop: 0.7, h: 7.5, yBase: 6.5 },
+      { rBot: 2.3, rTop: 0.12, h: 7.0, yBase: 11.2 },
+    ];
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const indices: number[] = [];
+    const segs = 5;
+    let vOffset = 0;
+
+    for (const t of tiers) {
+      for (let i = 0; i <= segs; i++) {
+        const ang = (i / segs) * Math.PI * 2;
+        const cos = Math.cos(ang);
+        const sin = Math.sin(ang);
+        positions.push(cos * t.rBot, t.yBase, sin * t.rBot);
+        normals.push(cos * 0.88, 0.47, sin * 0.88);
+        positions.push(cos * t.rTop, t.yBase + t.h, sin * t.rTop);
+        normals.push(cos * 0.82, 0.57, sin * 0.82);
+      }
+      for (let i = 0; i < segs; i++) {
+        const a = vOffset + i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, d, a, d, b);
+      }
+      vOffset += (segs + 1) * 2;
     }
 
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('aLightData', new THREE.BufferAttribute(attribs, 3));
-
-    const mat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      fog: false,
-      blending: THREE.AdditiveBlending,
-      uniforms: {
-        uTime: this.uTime,
-        uPixelScale: { value: window.innerHeight * Math.min(window.devicePixelRatio, 1.5) },
-      },
-      vertexShader: /* glsl */ `
-        attribute vec3 aLightData;
-        uniform float uTime;
-        uniform float uPixelScale;
-
-        varying vec3 vColor;
-        varying float vAlpha;
-
-        void main() {
-          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-          float rawDist = length(mvPos.xyz);
-          float dist = max(60.0, rawDist);
-
-          // Subtle nocturnal atmospheric twinkle
-          float twinkle = 0.80 + 0.20 * sin(uTime * (1.8 + aLightData.y * 2.5) + aLightData.z * 7.0);
-
-          // Warm golden / sodium-amber distant hillside village light clusters
-          vec3 deepAmber = vec3(1.00, 0.58, 0.16);
-          vec3 warmGold = vec3(1.00, 0.80, 0.40);
-          vec3 warmWhite = vec3(0.96, 0.94, 0.86);
-          vec3 c = mix(deepAmber, warmGold, smoothstep(0.0, 0.78, aLightData.y));
-          c = mix(c, warmWhite, smoothstep(0.88, 1.0, aLightData.y) * 0.55);
-          vColor = c * (1.35 * aLightData.x);
-
-          // Clear visibility across valley from 160 m out to 4.8 km
-          float distFade = (1.0 - smoothstep(2800.0, 4900.0, dist)) * smoothstep(130.0, 260.0, dist);
-          vAlpha = distFade * twinkle;
-
-          float worldRadius = (7.2 + aLightData.x * 6.8);
-          gl_PointSize = clamp(worldRadius * (uPixelScale * 0.42 / dist), 2.4, 18.0);
-
-          // Keep exact screen perspective while clamping depth inside camera.far = 550
-          vec3 clampedMv = mvPos.xyz;
-          if (rawDist > 480.0) {
-            clampedMv = (mvPos.xyz / rawDist) * 480.0;
-          }
-          gl_Position = projectionMatrix * vec4(clampedMv, 1.0);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        varying vec3 vColor;
-        varying float vAlpha;
-
-        void main() {
-          vec2 uv = gl_PointCoord * 2.0 - 1.0;
-          float r2 = dot(uv, uv);
-          if (r2 > 1.0) discard;
-
-          float halo = exp(-r2 * 3.8) * 0.52;
-          float core = exp(-r2 * 16.0) * 0.95;
-          float strength = (halo + core) * vAlpha;
-
-          gl_FragColor = vec4(vColor * strength, strength);
-        }
-      `,
-    });
-
-    const pts = new THREE.Points(geo, mat);
-    pts.name = 'E75_HillsideVillageLights';
-    pts.frustumCulled = false;
-    pts.renderOrder = 2;
-    this.group.add(pts);
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setIndex(indices);
+    return geo;
   }
 
-  private buildValleyMistLayers(): void {
-    // Soft translucent low-valley mist sheet kept light so village lights & blue ridges stay clear
-    const geo = new THREE.PlaneGeometry(4800, 4800, 1, 1);
-    geo.rotateX(-Math.PI * 0.5);
-    geo.translate(-650, -145, 1250);
+  private buildSpatializedMurreeSectors(isMobile: boolean): void {
+    const colForestDark = new THREE.Color(0x1f3626);
+    const colForestRich = new THREE.Color(0x2b4730);
+    const colMossRock = new THREE.Color(0x3d4a3a);
+    const colSlateRock = new THREE.Color(0x4e4a47);
+    const colSunsetCrest = new THREE.Color(0x7c5f4e);
+    const colMistHaze = new THREE.Color(0x886b80);
 
-    const mat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      fog: false,
+    const ridgeMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.94,
+      metalness: 0.0,
+      envMapIntensity: 0.22,
+      fog: true,
       side: THREE.DoubleSide,
-      uniforms: {
-        uTime: this.uTime,
-      },
-      vertexShader: /* glsl */ `
-        varying vec3 vWorldPos;
-        varying vec2 vLocalUv;
-        void main() {
-          vLocalUv = uv;
-          vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
-          gl_Position = projectionMatrix * viewMatrix * vec4(vWorldPos, 1.0);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform float uTime;
-        varying vec3 vWorldPos;
-        varying vec2 vLocalUv;
-
-        float cHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-        }
-        float cNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          vec2 u = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(cHash(i), cHash(i + vec2(1.0, 0.0)), u.x),
-            mix(cHash(i + vec2(0.0, 1.0)), cHash(i + vec2(1.0, 1.0)), u.x),
-            u.y
-          );
-        }
-        float cFbm(vec2 p) {
-          float v = 0.0;
-          float a = 0.52;
-          for (int i = 0; i < 3; i++) {
-            v += a * cNoise(p);
-            p = p * 2.05 + vec2(7.3, -4.1);
-            a *= 0.5;
-          }
-          return v;
-        }
-
-        void main() {
-          vec2 drift = vec2(uTime * 0.0025, uTime * 0.0016);
-          float cloud = smoothstep(0.42, 0.78, cFbm(vWorldPos.xz * 0.0008 + drift));
-          vec2 centered = vLocalUv * 2.0 - 1.0;
-          float edgeFade = 1.0 - smoothstep(0.40, 0.95, length(centered));
-
-          vec3 indigoMist = vec3(0.052, 0.092, 0.162);
-          float alpha = cloud * edgeFade * 0.22;
-          if (alpha < 0.004) discard;
-          gl_FragColor = vec4(indigoMist, alpha);
-        }
-      `,
     });
 
-    const plane = new THREE.Mesh(geo, mat);
-    plane.renderOrder = 3;
-    this.group.add(plane);
-  }
+    const pineGeo = this.buildPineSilhouetteGeometry();
+    const pineMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x1e3a27),
+      roughness: 0.92,
+      metalness: 0.0,
+      envMapIntensity: 0.25,
+      fog: true,
+    });
 
-  public onResize(height: number, pixelRatio: number): void {
-    this.group.traverse((obj) => {
-      if (obj instanceof THREE.Points) {
-        const mat = obj.material as THREE.ShaderMaterial;
-        mat.uniforms.uPixelScale.value = height * pixelRatio;
+    pineMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSunDir = { value: GOLDEN_SUN_DIR.clone() };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          /* glsl */ `
+          #include <common>
+          varying vec3 vRidgePineWPos;
+          varying vec3 vRidgePineWNrm;
+          varying float vRidgePineH;
+          `
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          /* glsl */ `
+          #include <worldpos_vertex>
+          vec4 rpLocal = vec4(transformed, 1.0);
+          vec3 rpNrm = objectNormal;
+          #ifdef USE_INSTANCING
+            rpLocal = instanceMatrix * rpLocal;
+            rpNrm = mat3(instanceMatrix) * rpNrm;
+          #endif
+          vRidgePineWPos = (modelMatrix * rpLocal).xyz;
+          vRidgePineWNrm = normalize(mat3(modelMatrix) * rpNrm);
+          vRidgePineH = smoothstep(2.0, 16.0, transformed.y);
+          `
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          /* glsl */ `
+          #include <common>
+          uniform vec3 uSunDir;
+          varying vec3 vRidgePineWPos;
+          varying vec3 vRidgePineWNrm;
+          varying float vRidgePineH;
+          `
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          /* glsl */ `
+          vec3 vDir = normalize(cameraPosition - vRidgePineWPos);
+          vec3 nW = normalize(vRidgePineWNrm);
+          float fresnel = pow(1.0 - max(0.0, dot(vDir, nW)), 2.6);
+          float sunSide = smoothstep(-0.25, 0.75, dot(nW, normalize(uSunDir))) * 0.65 + 0.35;
+          vec3 peachGold = vec3(0.95, 0.62, 0.36);
+          gl_FragColor.rgb += peachGold * fresnel * sunSide * (0.3 + 0.7 * vRidgePineH) * 0.28;
+          #include <dithering_fragment>
+          `
+        );
+    };
+    pineMat.customProgramCacheKey = () => 'e75-murree-sector-pines-v7';
+
+    // Fit cleanly inside camera.far (mobile: 450 m, desktop: 700 m) with lush forested Murree hills!
+    const sectorCount = 8;
+    const innerR = isMobile ? 270 : 390;
+    const outerR = isMobile ? 395 : 580;
+    const peakHeight = isMobile ? 105 : 155;
+    const baseY = -36;
+    const segsPerSector = isMobile ? 10 : 14;
+    const depthSegs = 5;
+
+    const dummy = new THREE.Object3D();
+    const tint = new THREE.Color();
+    const tmpCol = new THREE.Color();
+    const tmpN = new THREE.Vector3();
+
+    for (let s = 0; s < sectorCount; s++) {
+      const sectorGroup = new THREE.Group();
+      sectorGroup.name = `MurreeHorizonSector_${s}`;
+
+      const thetaStart = (s / sectorCount) * Math.PI * 2;
+      const thetaEnd = ((s + 1) / sectorCount) * Math.PI * 2;
+      const stride = segsPerSector + 1;
+      const vertCount = (depthSegs + 1) * stride;
+      const positions = new Float32Array(vertCount * 3);
+      const colors = new Float32Array(vertCount * 3);
+      const indices: number[] = [];
+
+      for (let iz = 0; iz <= depthSegs; iz++) {
+        const vz = iz / depthSegs;
+        const r = THREE.MathUtils.lerp(innerR, outerR, vz);
+        const arch = Math.sin(Math.pow(vz, 0.85) * Math.PI);
+
+        for (let ix = 0; ix <= segsPerSector; ix++) {
+          const ux = ix / segsPerSector;
+          const theta = THREE.MathUtils.lerp(thetaStart, thetaEnd, ux);
+          const cosT = Math.cos(theta);
+          const sinT = Math.sin(theta);
+
+          const hNoise = this.ridgedFbm(cosT * 2.6 + 4.3 + vz * 1.15, sinT * 2.6 - 2.6 + vz * 1.15);
+          const subRidge = this.noise2(cosT * 6.5 + 1.4, sinT * 6.5 - 1.4) * 0.24;
+          const elevFrac = THREE.MathUtils.clamp(hNoise * 0.82 + subRidge, 0.12, 1.0);
+
+          const y = vz === 0 ? baseY - 95 : baseY - 30 + arch * (24 + elevFrac * peakHeight);
+          const vIdx = iz * stride + ix;
+          positions[vIdx * 3] = cosT * r;
+          positions[vIdx * 3 + 1] = y;
+          positions[vIdx * 3 + 2] = sinT * r;
+        }
       }
-    });
+
+      for (let iz = 0; iz < depthSegs; iz++) {
+        for (let ix = 0; ix < segsPerSector; ix++) {
+          const a = iz * stride + ix;
+          const b = a + 1;
+          const c = a + stride;
+          const d = c + 1;
+          indices.push(a, c, d, a, d, b);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+
+      const normAttr = geo.getAttribute('normal');
+      const pineAnchors: { x: number; y: number; z: number; scale: number; yaw: number }[] = [];
+
+      for (let iz = 0; iz <= depthSegs; iz++) {
+        for (let ix = 0; ix <= segsPerSector; ix++) {
+          const vIdx = iz * stride + ix;
+          const x = positions[vIdx * 3];
+          const y = positions[vIdx * 3 + 1];
+          const z = positions[vIdx * 3 + 2];
+
+          tmpN.fromBufferAttribute(normAttr, vIdx).normalize();
+          const upDot = THREE.MathUtils.clamp(Math.abs(tmpN.y), 0, 1);
+          const sunFacing = THREE.MathUtils.clamp(tmpN.dot(GOLDEN_SUN_DIR) * 0.5 + 0.5, 0, 1);
+          const hNorm = THREE.MathUtils.clamp((y - (baseY - 25)) / Math.max(40, peakHeight), 0, 1);
+          const patchNoise = this.noise2(x * 0.015 + 1.4, z * 0.015 - 1.4);
+
+          tmpCol.copy(colForestDark).lerp(colForestRich, THREE.MathUtils.smoothstep(patchNoise, 0.25, 0.78));
+          const steepMask = 1.0 - THREE.MathUtils.smoothstep(upDot, 0.45, 0.82);
+          const rockMix = colMossRock.clone().lerp(colSlateRock, patchNoise);
+          tmpCol.lerp(rockMix, steepMask * 0.76);
+
+          const crestMask = THREE.MathUtils.smoothstep(hNorm, 0.62, 0.96) * (0.35 + 0.65 * sunFacing);
+          tmpCol.lerp(colSunsetCrest, crestMask * 0.46);
+
+          const baseMist = (1.0 - THREE.MathUtils.smoothstep(hNorm, 0.0, 0.35)) * 0.38;
+          tmpCol.lerp(colMistHaze, THREE.MathUtils.clamp(0.16 + baseMist, 0, 0.64));
+
+          colors[vIdx * 3] = tmpCol.r;
+          colors[vIdx * 3 + 1] = tmpCol.g;
+          colors[vIdx * 3 + 2] = tmpCol.b;
+
+          if (iz >= 1 && iz <= depthSegs - 1 && ix < segsPerSector && hNorm > 0.20 && upDot > 0.40) {
+            const rnd = this.hash2((s * 31 + ix) * 1.73 + iz * 11.3, 19.1);
+            if (rnd > (isMobile ? 0.48 : 0.30)) {
+              pineAnchors.push({
+                x: x + (this.hash2(ix, iz + s) - 0.5) * 14,
+                y: y - 1.5,
+                z: z + (this.hash2(iz, ix + s) - 0.5) * 14,
+                scale: 0.85 + this.hash2(ix * 3.1 + s, iz * 5.7) * 0.90,
+                yaw: rnd * Math.PI * 2,
+              });
+            }
+          }
+        }
+      }
+
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+      const ridgeMesh = new THREE.Mesh(geo, ridgeMat);
+      ridgeMesh.castShadow = false;
+      ridgeMesh.receiveShadow = false;
+      ridgeMesh.frustumCulled = true;
+      ridgeMesh.updateMatrix();
+      ridgeMesh.matrixAutoUpdate = false;
+      sectorGroup.add(ridgeMesh);
+
+      if (pineAnchors.length > 0) {
+        const inst = new THREE.InstancedMesh(pineGeo, pineMat, pineAnchors.length);
+        inst.castShadow = false;
+        inst.receiveShadow = false;
+        inst.frustumCulled = true;
+        for (let i = 0; i < pineAnchors.length; i++) {
+          const a = pineAnchors[i];
+          dummy.position.set(a.x, a.y, a.z);
+          dummy.rotation.set(0, a.yaw, 0);
+          dummy.scale.setScalar(a.scale);
+          dummy.updateMatrix();
+          inst.setMatrixAt(i, dummy.matrix);
+
+          const shade = 0.78 + this.hash2(i * 1.9 + s, a.yaw) * 0.36;
+          tint.setRGB(0.88 * shade, 1.0 * shade, 0.86 * shade);
+          inst.setColorAt(i, tint);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+        inst.computeBoundingSphere();
+        inst.updateMatrix();
+        inst.matrixAutoUpdate = false;
+        sectorGroup.add(inst);
+      }
+
+      // Precompute local bounding sphere for strict per-frame forward view-cone & frustum culling!
+      const sectorBox = new THREE.Box3().setFromObject(sectorGroup);
+      const localSphere = new THREE.Sphere();
+      sectorBox.getBoundingSphere(localSphere);
+
+      sectorGroup.updateMatrix();
+      sectorGroup.matrixAutoUpdate = false;
+      this.skylineRing.add(sectorGroup);
+
+      this.sectors.push({
+        group: sectorGroup,
+        localSphere,
+        worldSphere: localSphere.clone(),
+      });
+    }
   }
 
-  public update(dt: number): void {
-    this.uTime.value += dt;
+  public onResize(_height: number, _pixelRatio: number): void {
+    // No point-size resize needed
+  }
+
+  public update(camera: THREE.PerspectiveCamera): void {
+    const pos = camera.position;
+    this.skylineRing.position.set(pos.x, pos.y * 0.35, pos.z);
+    this.skylineRing.updateMatrixWorld(true);
+
+    // Cull Murree horizon sectors strictly against forward view-cone & camera frustum!
+    camera.getWorldPosition(this.camPos);
+    camera.getWorldDirection(this.camForward);
+    this.projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.projScreen);
+
+    for (let i = 0; i < this.sectors.length; i++) {
+      const sec = this.sectors[i];
+      sec.worldSphere.center.copy(sec.localSphere.center).add(this.skylineRing.position);
+      sec.worldSphere.radius = sec.localSphere.radius;
+
+      this.toSector.subVectors(sec.worldSphere.center, this.camPos);
+      if (this.toSector.dot(this.camForward) < -sec.worldSphere.radius - 12.0) {
+        sec.group.visible = false;
+        continue;
+      }
+
+      sec.group.visible = this.frustum.intersectsSphere(sec.worldSphere);
+    }
   }
 }

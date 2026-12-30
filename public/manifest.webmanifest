@@ -1,0 +1,26 @@
+{
+  "name": "E-75 Murree // Skyline GT-R R34",
+  "short_name": "E-75 Murree",
+  "description": "Golden-hour mountain driving simulation on Pakistan's E-75 Murree Expressway in a Nissan Skyline GT-R R34.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#1e2340",
+  "theme_color": "#1e2340",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
